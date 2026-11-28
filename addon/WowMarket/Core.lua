@@ -157,6 +157,74 @@ local function tsmValue(source, itemID)
   return nil
 end
 
+-- Provisional bands from TSM while our own 14-day history is too short (or for untracked items).
+-- Centre = TSM historical price; the band edges follow the same shape as our percentile rules:
+-- 적극 매수 ≤ 86.4% (= 0.95 / 1.10), 매수 ≤ 92%, 비쌈 > 108%, 판매 적기 ≥ 115%.
+-- TSM market value / historical acts as the trend guard.
+local TSM_BAND = { 0.95 / 1.10, 0.92, 1, 1.08, 1.15 }
+local function tsmBands(itemID)
+  local hist = tsmValue("DBHistorical", itemID) or tsmValue("DBRegionHistorical", itemID)
+  local mkt = tsmValue("DBMarket", itemID) or tsmValue("DBRegionMarketAvg", itemID)
+  local med = hist or mkt
+  if not med then return nil end
+  local band = {}
+  for i, f in ipairs(TSM_BAND) do band[i] = math.floor(med * f + 0.5) end
+  return band, (hist and mkt) and (mkt / hist) or nil
+end
+
+-- Our item entry, or a provisional copy built from TSM. Returns item, isProvisional.
+local function resolveItem(itemID)
+  local it = item(itemID)
+  if it and it.b and next(it.b) then return it, false end
+  local band, trend = tsmBands(itemID)
+  if not band then return it, false end
+  return {
+    n = it and it.n, r = it and it.r, cur = it and it.cur, t = trend,
+    b = { min = band, p500 = band, p1000 = band, p5000 = band },
+  }, true
+end
+
+local PROV = color("b28cff", "TSM 임시 기준")
+
+-- ------------------------------------------------------------------ prospecting yields (measured by you)
+-- /wm 감정 시작 → prospect one kind of ore → /wm 감정 끝. Bag counts of every tracked item are
+-- compared; the one ore that went down is the input, everything that went up is the output.
+-- Totals accumulate in WowMarketDB.yields[oreID] = { ore = units used, out = { [itemID] = units } }.
+local MIN_YIELD_SAMPLE = 100
+local EXTRA_OUTPUTS = { 242620, 242621 } -- 아른거리는 보석 가루 (not tracked by default)
+local recording
+
+local function bagCount(id)
+  local ok, n = pcall(C_Item.GetItemCount, id, false, false, true, false)
+  return ok and n or 0
+end
+
+local function countAll()
+  local t = {}
+  for id in pairs((WowMarketData or {}).items or {}) do t[id] = bagCount(id) end
+  for _, id in ipairs(EXTRA_OUTPUTS) do t[id] = bagCount(id) end
+  return t
+end
+
+local function itemName(id)
+  local it = item(id)
+  local n = (it and it.n) or C_Item.GetItemNameByID(id) or ("item " .. id)
+  return it and it.r and (n .. " " .. string.rep("◆", it.r)) or n
+end
+
+-- sell value (after the 5% cut) of what one ore turns into, priced at the current lowest listing
+local function processValue(oreID)
+  local y = db.yields and db.yields[oreID]
+  if not y or (y.ore or 0) < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
+  local v, missing = 0, 0
+  for gid, n in pairs(y.out) do
+    local it = item(gid)
+    local p = liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
+    if p then v = v + (n / y.ore) * p else missing = missing + 1 end
+  end
+  return math.floor(v * (1 - AH_CUT) + 0.5), y.ore, missing
+end
+
 -- current price for a size: live if we have it, else the last hourly snapshot
 local function currentPrice(itemID, it, sizeKey, qty)
   local B, L = liveCost(itemID, qty or SIZE_QTY[sizeKey])
@@ -170,15 +238,15 @@ end
 
 -- ------------------------------------------------------------------ tooltip
 local function addTooltip(tt, itemID)
-  local it = item(itemID)
-  if not it then return end
+  if not item(itemID) then return end -- tooltips only for tracked items (TSM already covers the rest)
+  local it, prov = resolveItem(itemID)
   local sizeKey = db.size
   local B, src = currentPrice(itemID, it, sizeKey)
   local s = evaluate(it, B, sizeKey)
   local sg = SIG[s.key]
 
   tt:AddLine(" ")
-  tt:AddDoubleLine(color("d9824b", "시세판") .. (it.r and ("  " .. rankText(it.r)) or ""),
+  tt:AddDoubleLine(color("d9824b", "시세판") .. (it.r and ("  " .. rankText(it.r)) or "") .. (prov and ("  " .. PROV) or ""),
     color(sg.color, "● " .. sg.label))
   if s.med then
     tt:AddDoubleLine(grey(SIZE_LABEL[sizeKey] .. (src and (" · " .. src) or "")),
@@ -189,10 +257,17 @@ local function addTooltip(tt, itemID)
     if s.trend and s.trend < RULES.trendFloor then
       tt:AddLine(color("e5604f", string.format("하락 추세 (%+.1f%%) — 기준을 낮춰 계산", (s.trend - 1) * 100)))
     end
+    if prov then tt:AddLine(grey("평소가 = TSM 장기 평균 · 시세판 기록 2일이 쌓이면 자동 전환")) end
   elseif s.key == "thin" then
     tt:AddLine(grey(SIZE_LABEL[sizeKey] .. "을 계산할 만큼 매물이 없습니다 (/wm size 로 수량 변경)"))
   else
-    tt:AddLine(grey("매수 기준이 아직 없습니다 (기록 2일 필요)"))
+    tt:AddLine(grey("매수 기준이 아직 없습니다 (기록 2일 필요, TSM 데이터도 없음)"))
+  end
+  local pv, sample = processValue(itemID)
+  if pv then
+    local cost = B or (it.cur and it.cur.min)
+    tt:AddDoubleLine(grey(string.format("감정 가치 (내 기록 %s개)", BreakUpLargeNumbers(sample))),
+      "|cffffffff" .. fmtG(pv) .. "|r" .. (cost and ("  " .. fmtPct(pv / cost - 1, false)) or ""))
   end
   local myBuy = tsmValue("AvgBuy", itemID)
   if myBuy then
@@ -208,7 +283,7 @@ local mirroredQty
 
 local function buildPanel()
   local f = CreateFrame("Frame", "WowMarketPanel", UIParent, "BackdropTemplate")
-  f:SetSize(250, 236)
+  f:SetSize(270, 272)
   f:SetFrameStrata("HIGH")
   f:SetBackdrop({
     bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1,
@@ -267,7 +342,7 @@ local function buildPanel()
 
   f.lines = {}
   local prev = qtyLabel
-  for i = 1, 7 do
+  for i = 1, 9 do
     local l = f:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     l:SetPoint("TOPLEFT", prev, "BOTTOMLEFT", 0, i == 1 and -12 or -5)
     l:SetPoint("RIGHT", f, "RIGHT", -10, 0)
@@ -283,10 +358,14 @@ local function buildPanel()
   function f:Refresh()
     local itemID = panelItem
     if not itemID then return end
-    local it = item(itemID)
+    local tracked = item(itemID)
+    local it, prov = resolveItem(itemID)
     local name = (it and it.n) or C_Item.GetItemNameByID(itemID) or ("item " .. itemID)
     self.title:SetText(name)
-    self.rank:SetText(it and it.r and rankText(it.r) or grey("item " .. itemID))
+    local sub = it and it.r and rankText(it.r) or grey("item " .. itemID)
+    if prov then sub = sub .. "  " .. PROV end
+    if not tracked then sub = sub .. "  " .. grey("(추적 안 함)") end
+    self.rank:SetText(sub)
     local qty = db.qty
     local sizeKey = sizeForQty(qty)
     local B, L = liveCost(itemID, qty)
@@ -313,6 +392,12 @@ local function buildPanel()
     local t = {
       string.format("지금 %s개 평균  |cffffffff%s|r  %s", BreakUpLargeNumbers(qty), fmtG(B), grey("(" .. ago(L.at) .. ")")),
     }
+    local pv = processValue(itemID)
+    if pv then
+      local gain = pv / B - 1
+      t[#t + 1] = "감정하면 개당 " .. fmtG(pv) .. "  " .. fmtPct(gain, false) ..
+        (gain > 0 and color("19c37d", "  가공 이익") or color("e5604f", "  가공 손해"))
+    end
     if s.med then
       t[#t + 1] = "평소보다 " .. fmtPct(s.vsMed, true) .. grey("   평소가 ") .. fmtG(s.med)
       t[#t + 1] = "매수 ≤ " .. color(SIG.buy.color, fmtG(s.buy)) .. "   적극 ≤ " .. color(SIG.strong.color, fmtG(s.strong))
@@ -328,7 +413,11 @@ local function buildPanel()
       t[#t + 1] = grey("매수 기준이 아직 없습니다 (기록 2일 필요)")
     end
     local myBuy = tsmValue("AvgBuy", itemID)
-    if myBuy then t[#t + 1] = "내 평균 매입 (TSM) " .. color("b28cff", fmtG(myBuy)) end
+    if myBuy and #t < #self.lines then t[#t + 1] = "내 평균 매입 (TSM) " .. color("b28cff", fmtG(myBuy)) end
+    local perDay = tsmValue("DBRegionSoldPerDay", itemID)
+    if perDay and #t < #self.lines then
+      t[#t + 1] = grey("지역 하루 판매 (TSM) ") .. BreakUpLargeNumbers(math.floor(perDay + 0.5)) .. grey("개")
+    end
     self:SetLines(t)
   end
 
@@ -396,6 +485,7 @@ local function status()
       db.tooltip and "켜짐" or "꺼짐", db.panel and "켜짐" or "꺼짐"))
   end
   say("/wm size 1|500|1000|5000  ·  /wm tip  ·  /wm panel  ·  /wm reset  ·  /wm <이름 또는 ID>")
+  say("/wm 감정 시작 → 광석 감정 → /wm 감정 끝  ·  /wm 감정 (기록 보기)  ·  /wm 감정 초기화 <광석>")
 end
 
 SLASH_WOWMARKET1 = "/wm"
@@ -425,12 +515,61 @@ SlashCmdList.WOWMARKET = function(msg)
     db.panelPos = nil
     if panel and panel:IsShown() then placePanel() end
     say("패널 위치를 초기화했습니다.")
+  elseif cmd == "감정" or cmd == "prospect" then
+    local sub, rest = (arg or ""):match("^(%S*)%s*(.-)$")
+    db.yields = db.yields or {}
+    if sub == "시작" or sub == "start" then
+      recording = { counts = countAll(), at = time() }
+      say("감정 기록 시작. 한 종류의 광석만 감정한 뒤 /wm 감정 끝 을 입력하세요.")
+    elseif sub == "끝" or sub == "stop" then
+      if not recording then say("먼저 /wm 감정 시작 을 입력하세요.") return end
+      local now, used, gained = countAll(), {}, {}
+      for id, before in pairs(recording.counts) do
+        local d = (now[id] or 0) - before
+        if d < 0 then used[#used + 1] = { id, -d } elseif d > 0 then gained[#gained + 1] = { id, d } end
+      end
+      recording = nil
+      if #used ~= 1 then
+        say(#used == 0 and "줄어든 광석이 없습니다. 기록하지 않았습니다."
+          or "여러 품목이 줄어서 어떤 광석의 결과인지 알 수 없습니다. 한 종류씩 다시 해주세요.")
+        return
+      end
+      local ore, n = used[1][1], used[1][2]
+      local y = db.yields[ore] or { ore = 0, out = {} }
+      y.ore = y.ore + n
+      local parts = {}
+      for _, g in ipairs(gained) do
+        y.out[g[1]] = (y.out[g[1]] or 0) + g[2]
+        parts[#parts + 1] = string.format("%s %d", itemName(g[1]), g[2])
+      end
+      db.yields[ore] = y
+      say(string.format("%s %d개 → %s", itemName(ore), n, #parts > 0 and table.concat(parts, ", ") or "결과 없음"))
+      say(string.format("누적 %s개 기록됨%s", BreakUpLargeNumbers(y.ore),
+        y.ore < MIN_YIELD_SAMPLE and string.format(" (가공 가치는 %d개부터 계산)", MIN_YIELD_SAMPLE) or ""))
+    elseif sub == "초기화" or sub == "reset" then
+      local ids = rest ~= "" and findItems(rest) or {}
+      if #ids == 0 then say("/wm 감정 초기화 <광석 이름 또는 ID>") return end
+      for _, id in ipairs(ids) do db.yields[id] = nil end
+      say(#ids .. "개 광석의 감정 기록을 지웠습니다.")
+    else
+      local any = false
+      for ore, y in pairs(db.yields) do
+        any = true
+        local parts = {}
+        for gid, n in pairs(y.out) do parts[#parts + 1] = string.format("%s %.1f", itemName(gid), n / y.ore * 100) end
+        table.sort(parts)
+        local v = processValue(ore)
+        say(string.format("%s (%s개) 100개당: %s%s", itemName(ore), BreakUpLargeNumbers(y.ore), table.concat(parts, ", "),
+          v and ("  · 가공 가치 " .. fmtG(v) .. "/개") or ""))
+      end
+      if not any then say("감정 기록이 없습니다. /wm 감정 시작 → 감정 → /wm 감정 끝") end
+    end
   else
     local ids = findItems(msg)
     if #ids == 0 then say("'" .. msg .. "' 품목을 찾지 못했습니다.") return end
     for i = 1, math.min(#ids, 6) do
       local iid = ids[i]
-      local it = item(iid)
+      local it = resolveItem(iid)
       local B, src = currentPrice(iid, it, db.size)
       local s = evaluate(it, B, db.size)
       say(string.format("%s %s  %s  지금 %s (%s)  매수 ≤ %s  적극 ≤ %s  평소 %s",

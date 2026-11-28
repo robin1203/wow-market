@@ -54,6 +54,10 @@ jobs:
         env:
           BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
           BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+          # optional: Discord alert when items newly enter the buy zone (see README)
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          ALERT_SIZE: ${{ vars.ALERT_SIZE }}
+          ALERT_LEVELS: ${{ vars.ALERT_LEVELS }}
         run: python scripts/collect.py --data-dir data --items items.json --state-file .state/book.json.gz
 
       - name: 이번 스냅샷 보관

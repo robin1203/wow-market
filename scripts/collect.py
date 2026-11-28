@@ -464,7 +464,8 @@ def main():
 
     latest_path = os.path.join(args.data_dir, "latest.json")
     latest = load_json(latest_path, {})
-    if latest.get("ts") == ts:
+    is_new = latest.get("ts") != ts
+    if not is_new:
         print("새 스냅샷이 아닙니다 (이미 저장됨). 건너뜀.")
     else:
         state = load_state(args.state_file)
@@ -502,6 +503,10 @@ def main():
         save_json(os.path.join(args.data_dir, "signals.json"), signals)
         print(f"매수 기준 계산: {len(signals['items'])}개 품목")
     write_addon_data(args.data_dir, items, signals, load_json(latest_path, {}))
+    if is_new and signals is not None:
+        import alerts
+
+        alerts.run(args.data_dir, items, signals, load_json(latest_path, {}))
 
     if not args.commodities_file:
         n = update_meta(args.data_dir, sorted(tracked))
