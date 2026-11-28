@@ -6,7 +6,7 @@
 -- listings are read and the real average cost for the chosen quantity is judged against those bands.
 -- The rules mirror assets/app.js on the website.
 
-local ADDON_NAME = ...
+local ADDON_NAME, ns = ... -- ns: shared with Market.lua (the auction-house tab)
 
 local AH_CUT = 0.05
 local RULES = { strongNet = 0.10, trendFloor = 0.97 }
@@ -119,7 +119,13 @@ end
 -- ------------------------------------------------------------------ live auction data
 local function captureCommodity(itemID)
   local n = C_AuctionHouse.GetNumCommoditySearchResults(itemID)
-  if not n or n == 0 then return end
+  if not n or n == 0 then
+    -- a completed search with nothing listed is a real answer ("no listings"), not missing data
+    if C_AuctionHouse.HasFullCommoditySearchResults(itemID) then
+      live[itemID] = { at = time(), lots = {}, total = 0, full = true }
+    end
+    return
+  end
   local lots, total = {}, 0
   for i = 1, n do
     local r = C_AuctionHouse.GetCommoditySearchResultInfo(itemID, i)
@@ -453,7 +459,7 @@ local function placePanel()
 end
 
 local function showPanel(itemID)
-  if not db.panel then return end
+  if not db.panel or ns.suppressPanel then return end -- the 시세판 tab scans many items
   panel = panel or buildPanel()
   panelItem = itemID
   if not panel:IsShown() then placePanel() end
@@ -578,6 +584,26 @@ SlashCmdList.WOWMARKET = function(msg)
     end
   end
 end
+
+-- ------------------------------------------------------------------ shared with Market.lua
+ns.AH_CUT = AH_CUT
+ns.LIVE_TTL = LIVE_TTL
+ns.SIG = SIG
+ns.live = live
+ns.item = item
+ns.evaluate = evaluate
+ns.resolveItem = resolveItem
+ns.processValue = processValue
+ns.captureCommodity = captureCommodity
+ns.tsmValue = tsmValue
+ns.fmtG = fmtG
+ns.fmtPct = fmtPct
+ns.color = color
+ns.grey = grey
+ns.ago = ago
+ns.rankText = rankText
+ns.say = say
+ns.db = function() return db end
 
 -- ------------------------------------------------------------------ events
 local ev = CreateFrame("Frame")

@@ -44,9 +44,10 @@ $addons = Join-Path $WowDir "Interface\AddOns"
 if (-not (Test-Path $addons)) { throw "AddOns 폴더가 없습니다: $addons" }
 $dest = Join-Path $addons "WowMarket"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-foreach ($f in @("WowMarket.toc", "Core.lua")) {
-  Copy-Item -Path (Join-Path $PSScriptRoot "WowMarket\$f") -Destination $dest -Force
-}
+# every addon file except Data.lua (that one comes from update-data.ps1)
+Get-ChildItem -Path (Join-Path $PSScriptRoot "WowMarket") -File |
+  Where-Object { $_.Name -ne "Data.lua" } |
+  ForEach-Object { Copy-Item -Path $_.FullName -Destination $dest -Force }
 if (-not (Test-Path (Join-Path $dest "Data.lua"))) {
   Copy-Item -Path (Join-Path $PSScriptRoot "WowMarket\Data.lua") -Destination $dest
 }
