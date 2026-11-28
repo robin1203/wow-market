@@ -6,5 +6,6 @@
 ## OptionalDeps: TradeSkillMaster, Auctionator, Blizzard_AuctionHouseUI
 
 Data.lua
+Yields.lua
 Core.lua
 Market.lua

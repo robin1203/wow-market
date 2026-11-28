@@ -226,10 +226,25 @@ local function itemName(id)
   return it and it.r and (n .. " " .. string.rep("◆", it.r)) or n
 end
 
+-- Seed (Yields.lua, e.g. from a CraftSim log) + everything recorded in-game, added together.
+local function combinedYield(oreID)
+  local seed = WowMarketYieldSeed and WowMarketYieldSeed[oreID]
+  local mine = db.yields and db.yields[oreID]
+  if not seed and not mine then return nil end
+  local y = { ore = 0, out = {}, seedOre = seed and seed.ore or 0, mineOre = mine and mine.ore or 0 }
+  for _, src in ipairs({ seed or false, mine or false }) do
+    if src then
+      y.ore = y.ore + (src.ore or 0)
+      for id, n in pairs(src.out or {}) do y.out[id] = (y.out[id] or 0) + n end
+    end
+  end
+  return y
+end
+
 -- sell value (after the 5% cut) of what one ore turns into, priced at the current lowest listing
 local function processValue(oreID)
-  local y = db.yields and db.yields[oreID]
-  if not y or (y.ore or 0) < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
+  local y = combinedYield(oreID)
+  if not y or y.ore < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
   local v, missing = 0, 0
   for gid, n in pairs(y.out) do
     local it = item(gid)
@@ -238,6 +253,51 @@ local function processValue(oreID)
   end
   return math.floor(v * (1 - AH_CUT) + 0.5), y.ore, missing
 end
+
+-- ---- automatic recording of every prospect / mill -------------------------------------------
+-- Same hooks CraftSim uses: C_TradeSkillUI.CraftSalvage tells us which item is being processed,
+-- TRADE_SKILL_ITEM_CRAFTED_RESULT reports each output. The input used is the drop in its bag count
+-- (counts resourcefulness correctly; the result data sometimes omits salvage refunds).
+-- A batch ends after 15 s without results, or when a different item is processed.
+local AUTO_IDLE = 15
+local autoRec
+
+local function finishAuto()
+  local r = autoRec
+  autoRec = nil
+  if not r or not db then return end
+  local used = r.startCount - bagCount(r.ore)
+  if used <= 0 or not next(r.out) then return end
+  db.yields = db.yields or {}
+  local y = db.yields[r.ore] or { ore = 0, out = {} }
+  y.ore = y.ore + used
+  local parts = {}
+  for id, n in pairs(r.out) do
+    y.out[id] = (y.out[id] or 0) + n
+    parts[#parts + 1] = string.format("%s %d", itemName(id), n)
+  end
+  db.yields[r.ore] = y
+  table.sort(parts)
+  local total = combinedYield(r.ore)
+  print(string.format("|cffd9824b[시세판]|r 감정 기록: %s %d개 → %s  |cff8b928f(누적 %s개)|r",
+    itemName(r.ore), used, table.concat(parts, ", "), BreakUpLargeNumbers(total and total.ore or y.ore)))
+end
+
+hooksecurefunc(C_TradeSkillUI, "CraftSalvage", function(_, _, itemTargetLocation)
+  if not db or db.autoYield == false then return end
+  local ok, oreID = pcall(function() return itemTargetLocation and C_Item.GetItemID(itemTargetLocation) end)
+  if not ok or not oreID then return end
+  if autoRec and autoRec.ore ~= oreID then finishAuto() end
+  if not autoRec then
+    -- this hook runs before the cast finishes, so the bag still holds the ore it will use
+    autoRec = { ore = oreID, startCount = bagCount(oreID), out = {}, last = GetTime() }
+  end
+  autoRec.last = GetTime()
+end)
+
+C_Timer.NewTicker(3, function()
+  if autoRec and GetTime() - autoRec.last > AUTO_IDLE then finishAuto() end
+end)
 
 -- current price for a size: live if we have it, else the last hourly snapshot
 local function currentPrice(itemID, it, sizeKey, qty)
@@ -499,7 +559,7 @@ local function status()
       db.tooltip and "켜짐" or "꺼짐", db.panel and "켜짐" or "꺼짐"))
   end
   say("/wm size 1|500|1000|5000  ·  /wm tip  ·  /wm panel  ·  /wm reset  ·  /wm <이름 또는 ID>")
-  say("/wm 감정 시작 → 광석 감정 → /wm 감정 끝  ·  /wm 감정 (기록 보기)  ·  /wm 감정 초기화 <광석>")
+  say("/wm 감정 (산출량 보기, 감정하면 자동 기록)  ·  /wm 감정 자동 (켜기/끄기)  ·  /wm 감정 초기화 <광석>")
 end
 
 SLASH_WOWMARKET1 = "/wm"
@@ -564,19 +624,30 @@ SlashCmdList.WOWMARKET = function(msg)
       local ids = rest ~= "" and findItems(rest) or {}
       if #ids == 0 then say("/wm 감정 초기화 <광석 이름 또는 ID>") return end
       for _, id in ipairs(ids) do db.yields[id] = nil end
-      say(#ids .. "개 광석의 감정 기록을 지웠습니다.")
+      say(#ids .. "개 광석의 내 감정 기록을 지웠습니다. (Yields.lua의 시작 자료는 남아 있습니다)")
+    elseif sub == "자동" or sub == "auto" then
+      db.autoYield = db.autoYield == false
+      say("감정·제분 자동 기록 " .. (db.autoYield and "켜짐" or "꺼짐"))
     else
+      local ores = {}
+      for ore in pairs(db.yields) do ores[ore] = true end
+      for ore in pairs(WowMarketYieldSeed or {}) do ores[ore] = true end
       local any = false
-      for ore, y in pairs(db.yields) do
-        any = true
-        local parts = {}
-        for gid, n in pairs(y.out) do parts[#parts + 1] = string.format("%s %.1f", itemName(gid), n / y.ore * 100) end
-        table.sort(parts)
-        local v = processValue(ore)
-        say(string.format("%s (%s개) 100개당: %s%s", itemName(ore), BreakUpLargeNumbers(y.ore), table.concat(parts, ", "),
-          v and ("  · 가공 가치 " .. fmtG(v) .. "/개") or ""))
+      for ore in pairs(ores) do
+        local y = combinedYield(ore)
+        if y and y.ore > 0 then
+          any = true
+          local parts = {}
+          for gid, n in pairs(y.out) do parts[#parts + 1] = string.format("%s %.1f", itemName(gid), n / y.ore * 100) end
+          table.sort(parts)
+          local v = processValue(ore)
+          say(string.format("%s (%s개: 시작 자료 %s + 내 기록 %s) 100개당: %s%s", itemName(ore), BreakUpLargeNumbers(y.ore),
+            BreakUpLargeNumbers(y.seedOre), BreakUpLargeNumbers(y.mineOre), table.concat(parts, ", "),
+            v and ("  · 감정 가치 " .. fmtG(v) .. "/개") or ""))
+        end
       end
-      if not any then say("감정 기록이 없습니다. /wm 감정 시작 → 감정 → /wm 감정 끝") end
+      if not any then say("감정 기록이 없습니다. 감정하면 자동으로 기록됩니다.") end
+      say(grey("자동 기록 " .. (db.autoYield == false and "꺼짐" or "켜짐") .. " (/wm 감정 자동)"))
     end
   else
     local ids = findItems(msg)
@@ -619,6 +690,8 @@ ev:RegisterEvent("ADDON_LOADED")
 ev:RegisterEvent("PLAYER_LOGIN")
 ev:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
 ev:RegisterEvent("AUCTION_HOUSE_CLOSED")
+ev:RegisterEvent("TRADE_SKILL_ITEM_CRAFTED_RESULT")
+ev:RegisterEvent("PLAYER_LOGOUT")
 ev:SetScript("OnEvent", function(_, event, arg1)
   if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
     WowMarketDB = WowMarketDB or {}
@@ -644,5 +717,16 @@ ev:SetScript("OnEvent", function(_, event, arg1)
     showPanel(arg1)
   elseif event == "AUCTION_HOUSE_CLOSED" then
     if panel then panel:Hide() end
+  elseif event == "TRADE_SKILL_ITEM_CRAFTED_RESULT" then
+    local data = arg1
+    if autoRec and type(data) == "table" then
+      local id = data.itemID or (data.hyperlink and tonumber(data.hyperlink:match("item:(%d+)")))
+      if id and id ~= autoRec.ore and (data.quantity or 0) > 0 then
+        autoRec.out[id] = (autoRec.out[id] or 0) + data.quantity
+      end
+      autoRec.last = GetTime()
+    end
+  elseif event == "PLAYER_LOGOUT" then
+    finishAuto() -- don't lose a batch that was still running
   end
 end)
