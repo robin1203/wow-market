@@ -7,7 +7,7 @@
 -- For cheap by-products whose listing price isn't what you really get (slow to sell, high deposit
 -- lost on every expiry/relist). Change in-game with /wm 고정가 (that setting wins over this list).
 WowMarketPriceFix = {
-  [242789] = 20000, -- 어스름장막 돌 ◆ (품질 1): 항상 2골드로 계산
+  [242788] = 20000, -- 어스름장막 돌 ◆ (품질 1): 항상 2골드로 계산
 }
 
 WowMarketYieldSeed = {
@@ -22,7 +22,7 @@ WowMarketYieldSeed = {
       [242554] = 48,  -- 아마니 청금석 ◆
       [242553] = 26,  -- 선혈 석류석 ◆
       [242787] = 180, -- 결정 유리 ◆
-      [242789] = 275, -- 어스름장막 돌 ◆
+      [242788] = 275, -- 어스름장막 돌 ◆
     },
     source = "CraftSim 236회",
   },

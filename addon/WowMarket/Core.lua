@@ -280,19 +280,41 @@ local function processValue(oreID)
 end
 
 -- ---- automatic recording of every prospect / mill -------------------------------------------
--- Same hooks CraftSim uses: C_TradeSkillUI.CraftSalvage tells us which item is being processed,
--- TRADE_SKILL_ITEM_CRAFTED_RESULT reports each output. The input used is the drop in its bag count
--- (counts resourcefulness correctly; the result data sometimes omits salvage refunds).
+-- Same signals CraftSim uses:
+--   C_TradeSkillUI.CraftSalvage            which item is processed, recipe → ore per cast (schematic quantityMax)
+--   TRADE_SKILL_CRAFT_BEGIN + UNIT_SPELLCAST_SUCCEEDED   counts finished casts (interrupted ones don't count)
+--   TRADE_SKILL_ITEM_CRAFTED_RESULT        each output, plus resourcefulness refunds (resourcesReturned)
+-- Ore used = casts × ore per cast − refunds reported. The bag drop is only a cross-check: it is
+-- exact when nothing else touches that ore (it also catches refunds Blizzard forgets to report),
+-- but posting, mailing or banking the ore during the batch inflates it — so it is used only when it
+-- is smaller than the cast count and no ore came into the bags during the batch.
 -- A batch ends after 15 s without results, or when a different item is processed.
 local AUTO_IDLE = 15
+local DEFAULT_PER_CAST = 5
 local autoRec
+
+local function perCastFor(recipeID)
+  local ok, schematic = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
+  local q = ok and schematic and schematic.quantityMax
+  return (q and q > 0) and q or DEFAULT_PER_CAST
+end
 
 local function finishAuto()
   local r = autoRec
   autoRec = nil
   if not r or not db then return end
-  local used = r.startCount - bagCount(r.ore)
-  if used <= 0 or not next(r.out) then return end
+  local bagUsed = r.startCount - bagCount(r.ore)
+  local counted = r.casts > 0 and (r.casts * r.perCast - r.refund) or nil
+  local used, how
+  if counted and counted > 0 then
+    used, how = counted, string.format("감정 %d회", r.casts)
+    if not r.oreAdded and bagUsed > 0 and bagUsed < counted then
+      used, how = bagUsed, string.format("감정 %d회, 가방 기준", r.casts) -- catches unreported refunds
+    end
+  elseif not r.oreAdded and bagUsed > 0 then
+    used, how = bagUsed, "가방 기준" -- casts weren't counted; the bag drop is all we have
+  end
+  if not used or used <= 0 or not next(r.out) then return end
   db.yields = db.yields or {}
   local y = db.yields[r.ore] or { ore = 0, out = {} }
   y.ore = y.ore + used
@@ -304,21 +326,61 @@ local function finishAuto()
   db.yields[r.ore] = y
   table.sort(parts)
   local total = combinedYield(r.ore)
-  print(string.format("|cffd9824b[시세판]|r 감정 기록: %s %d개 → %s  |cff8b928f(누적 %s개)|r",
-    itemName(r.ore), used, table.concat(parts, ", "), BreakUpLargeNumbers(total and total.ore or y.ore)))
+  print(string.format("|cffd9824b[시세판]|r 감정 기록: %s %d개 (%s) → %s  |cff8b928f(누적 %s개)|r",
+    itemName(r.ore), used, how, table.concat(parts, ", "), BreakUpLargeNumbers(total and total.ore or y.ore)))
 end
 
-hooksecurefunc(C_TradeSkillUI, "CraftSalvage", function(_, _, itemTargetLocation)
+hooksecurefunc(C_TradeSkillUI, "CraftSalvage", function(recipeID, _, itemTargetLocation)
   if not db or db.autoYield == false then return end
   local ok, oreID = pcall(function() return itemTargetLocation and C_Item.GetItemID(itemTargetLocation) end)
   if not ok or not oreID then return end
   if autoRec and autoRec.ore ~= oreID then finishAuto() end
   if not autoRec then
     -- this hook runs before the cast finishes, so the bag still holds the ore it will use
-    autoRec = { ore = oreID, startCount = bagCount(oreID), out = {}, last = GetTime() }
+    local n = bagCount(oreID)
+    autoRec = {
+      ore = oreID, recipeID = recipeID, perCast = perCastFor(recipeID),
+      startCount = n, lastCount = n, casts = 0, refund = 0, ops = {}, out = {}, last = GetTime(),
+    }
   end
   autoRec.last = GetTime()
 end)
+
+-- events feeding the running batch (registered on the main event frame below)
+local function onCraftBegin(spellID)
+  if autoRec then autoRec.spell = spellID end
+end
+local function onSpellSucceeded(unit, spellID)
+  if autoRec and unit == "player" and spellID and spellID == (autoRec.spell or autoRec.recipeID) then
+    autoRec.casts = autoRec.casts + 1
+    autoRec.last = GetTime()
+  end
+end
+local function onCraftResult(data)
+  if not autoRec or type(data) ~= "table" then return end
+  local id = data.itemID or (data.hyperlink and tonumber(data.hyperlink:match("item:(%d+)")))
+  if id and id ~= autoRec.ore and (data.quantity or 0) > 0 then
+    autoRec.out[id] = (autoRec.out[id] or 0) + data.quantity
+  end
+  -- resourcefulness: count each operation's refund once (a cast can report several result tables)
+  local op = data.operationID
+  if data.resourcesReturned and not (op and autoRec.ops[op]) then
+    if op then autoRec.ops[op] = true end
+    for _, ret in pairs(data.resourcesReturned) do
+      if ret.reagent and ret.reagent.itemID == autoRec.ore then
+        autoRec.refund = autoRec.refund + (ret.quantity or 0)
+      end
+    end
+  end
+  autoRec.last = GetTime()
+end
+local function onBagUpdate()
+  -- ore coming INTO the bags (purchase, mail, bank) makes the bag drop meaningless for this batch
+  if not autoRec then return end
+  local n = bagCount(autoRec.ore)
+  if n > autoRec.lastCount then autoRec.oreAdded = true end
+  autoRec.lastCount = n
+end
 
 C_Timer.NewTicker(3, function()
   if autoRec and GetTime() - autoRec.last > AUTO_IDLE then finishAuto() end
@@ -760,13 +822,26 @@ ev:RegisterEvent("PLAYER_LOGIN")
 ev:RegisterEvent("COMMODITY_SEARCH_RESULTS_UPDATED")
 ev:RegisterEvent("AUCTION_HOUSE_CLOSED")
 ev:RegisterEvent("TRADE_SKILL_ITEM_CRAFTED_RESULT")
+ev:RegisterEvent("TRADE_SKILL_CRAFT_BEGIN")
+ev:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
+ev:RegisterEvent("BAG_UPDATE_DELAYED")
 ev:RegisterEvent("PLAYER_LOGOUT")
-ev:SetScript("OnEvent", function(_, event, arg1)
+ev:SetScript("OnEvent", function(_, event, arg1, _, arg3)
   if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
     WowMarketDB = WowMarketDB or {}
     db = WowMarketDB
     for k, v in pairs(DEFAULTS) do if db[k] == nil then db[k] = v end end
     if not SIZE_QTY[db.size] then db.size = DEFAULTS.size end
+    -- v2 counts ore by casts; v1 used only the bag drop, which posting/mailing the ore inflated.
+    -- Keep the old records aside (WowMarketDB.yieldsOld) and start clean.
+    if (db.yieldsVersion or 1) < 2 then
+      if db.yields and next(db.yields) then
+        db.yieldsOld = db.yields
+        db.yields = {}
+        db.yieldsResetNotice = true
+      end
+      db.yieldsVersion = 2
+    end
 
     TooltipDataProcessor.AddTooltipPostCall(Enum.TooltipDataType.Item, function(tooltip, data)
       if not db.tooltip or not data or not data.id then return end
@@ -775,6 +850,10 @@ ev:SetScript("OnEvent", function(_, event, arg1)
       addTooltip(tooltip, data.id)
     end)
   elseif event == "PLAYER_LOGIN" then
+    if db.yieldsResetNotice then
+      db.yieldsResetNotice = nil
+      say("감정 기록 방식을 고쳤습니다 (감정 횟수 기준). 예전 자동 기록은 광석 수가 부풀려졌을 수 있어 따로 보관하고 새로 쌓습니다.")
+    end
     local ts = WowMarketData and WowMarketData.ts or 0
     if ts == 0 then
       say("데이터가 없습니다. addon\\update-data.ps1 을 실행한 뒤 /reload 하세요.")
@@ -787,14 +866,13 @@ ev:SetScript("OnEvent", function(_, event, arg1)
   elseif event == "AUCTION_HOUSE_CLOSED" then
     if panel then panel:Hide() end
   elseif event == "TRADE_SKILL_ITEM_CRAFTED_RESULT" then
-    local data = arg1
-    if autoRec and type(data) == "table" then
-      local id = data.itemID or (data.hyperlink and tonumber(data.hyperlink:match("item:(%d+)")))
-      if id and id ~= autoRec.ore and (data.quantity or 0) > 0 then
-        autoRec.out[id] = (autoRec.out[id] or 0) + data.quantity
-      end
-      autoRec.last = GetTime()
-    end
+    onCraftResult(arg1)
+  elseif event == "TRADE_SKILL_CRAFT_BEGIN" then
+    onCraftBegin(arg1)
+  elseif event == "UNIT_SPELLCAST_SUCCEEDED" then
+    onSpellSucceeded(arg1, arg3)
+  elseif event == "BAG_UPDATE_DELAYED" then
+    onBagUpdate()
   elseif event == "PLAYER_LOGOUT" then
     finishAuto() -- don't lose a batch that was still running
   end
