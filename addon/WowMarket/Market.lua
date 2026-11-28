@@ -30,6 +30,7 @@ local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much t
 local SKIP_ABOVE = 1.20
 local SKIP_DATA_AGE = 3 * 3600
 local SELL_TIERS = 5 -- price buttons in the sell box (click = use that price)
+local REUSE_SEARCH = 120 -- seconds: a search this recent (ours or another addon's) isn't repeated by a full scan
 
 local M = {}
 ns.market = M
@@ -318,16 +319,35 @@ function M.Scan(ids, front)
   scanner:SetScript("OnUpdate", onUpdate)
 end
 
+-- A search made by anything else (Auctionator, TSM, the default UI) was just captured by Core:
+-- use it right away instead of waiting for our own scan to reach that item.
+function M.OnLiveCapture(id)
+  if current and current.id == id then return end -- our own search; finishCurrent handles it
+  if not ((WowMarketData or {}).items or {})[id] then return end
+  results[id] = analyze(id)
+  skipped[id] = nil
+  resort()
+  M.Refresh()
+end
+
+-- searched (by anything) this recently: the scan reuses that result instead of asking again
+local function fresh(id)
+  local L = ns.live[id]
+  return L and (time() - L.at) < REUSE_SEARCH
+end
+
 function M.ScanAll()
   wipe(queue)
   wipe(skipped)
   local ids = {}
-  local fresh = WowMarketData and WowMarketData.ts and (time() - WowMarketData.ts) < SKIP_DATA_AGE
+  local dataFresh = WowMarketData and WowMarketData.ts and (time() - WowMarketData.ts) < SKIP_DATA_AGE
   for id, it in pairs((WowMarketData or {}).items or {}) do
     local r = results[id] or analyze(id)
     if r.state ~= "nobase" and not excluded(id) then
       local curMin = it.cur and it.cur.min
-      if fresh and curMin and r.maxBuy and r.maxBuy > 0 and curMin > r.maxBuy * SKIP_ABOVE then
+      if fresh(id) then
+        -- already live: nothing to ask
+      elseif dataFresh and curMin and r.maxBuy and r.maxBuy > 0 and curMin > r.maxBuy * SKIP_ABOVE then
         skipped[id] = true
       else
         ids[#ids + 1] = id
@@ -1044,7 +1064,7 @@ local function scanBagItems()
   M.RebuildSell()
   local ids = {}
   for _, s in ipairs(sellList) do
-    if s.state ~= "nobase" then ids[#ids + 1] = s.id end
+    if s.state ~= "nobase" and not fresh(s.id) then ids[#ids + 1] = s.id end
   end
   if #ids > 0 then
     scanTotal, scanDone = #ids + #queue + (current and 1 or 0), 0

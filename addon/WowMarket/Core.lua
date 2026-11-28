@@ -863,6 +863,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, _, arg3)
     end
   elseif event == "COMMODITY_SEARCH_RESULTS_UPDATED" then
     captureCommodity(arg1)
+    if ns.market and ns.market.OnLiveCapture then ns.market.OnLiveCapture(arg1) end
     showPanel(arg1)
   elseif event == "AUCTION_HOUSE_CLOSED" then
     if panel then panel:Hide() end
