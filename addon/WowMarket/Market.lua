@@ -25,6 +25,10 @@ local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseS
 local MDEFAULTS = { net = 10, days = 3, process = true, duration = 2, share = 25, minDaily = 50 }
 local UNKNOWN_SALES_SHARE = 0.10 -- buy cap when daily sales are unknown: 10% of what is listed
 local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much to be recommended
+-- [다시 조회] skips items whose latest collected lowest price is this far above max buy (they are
+-- almost surely not a buy). Only when the collected data is fresh; picking a skipped item scans it.
+local SKIP_ABOVE = 1.20
+local SKIP_DATA_AGE = 3 * 3600
 
 local M = {}
 ns.market = M
@@ -41,6 +45,7 @@ local function mdb()
   local db = ns.db()
   db.market = db.market or {}
   for k, v in pairs(MDEFAULTS) do if db.market[k] == nil then db.market[k] = v end end
+  db.market.skipCats = db.market.skipCats or {} -- [category] = true: hidden from the buy list, never scanned
   return db.market
 end
 
@@ -90,6 +95,22 @@ local function noteBuy(id, qty, base)
     b.qty, b.at = b.qty + qty, time()
   else
     sessionBuys[id] = { base = base or (inventoryCount(id)), qty = qty, at = time() }
+  end
+end
+
+-- A purchase takes the cheapest listings first: remove them from the last scan so the list is
+-- right immediately, without waiting for the next search to come back.
+local function consumeLots(id, qty)
+  local L = ns.live[id]
+  if not L then return end
+  local need = qty
+  while need > 0 and L.lots[1] do
+    local lot = L.lots[1]
+    local take = math.min(lot[2], need)
+    lot[2] = lot[2] - take
+    need = need - take
+    L.total = math.max(0, (L.total or 0) - take)
+    if lot[2] <= 0 then table.remove(L.lots, 1) end
   end
 end
 
@@ -203,9 +224,22 @@ end
 
 local STATE_RANK = { buy = 0, slow = 1, stocked = 2, unscanned = 3, none = 4, empty = 5, nobase = 6 }
 local function buyable(r) return r and (r.state == "buy" or r.state == "slow") end
+local function category(id)
+  local it = ((WowMarketData or {}).items or {})[id]
+  return it and it.c
+end
+local function excluded(id)
+  local c = category(id)
+  return c and mdb().skipCats[c] or false
+end
+
+local skipped = {} -- itemIDs the last [다시 조회] left out as hopeless
+
 local function resort()
   wipe(order)
-  for id in pairs(results) do order[#order + 1] = id end
+  for id in pairs(results) do
+    if not excluded(id) then order[#order + 1] = id end
+  end
   table.sort(order, function(a, b)
     local ra, rb = results[a], results[b]
     if ra.state ~= rb.state then return STATE_RANK[ra.state] < STATE_RANK[rb.state] end
@@ -285,10 +319,19 @@ end
 
 function M.ScanAll()
   wipe(queue)
+  wipe(skipped)
   local ids = {}
-  for id in pairs((WowMarketData or {}).items or {}) do
+  local fresh = WowMarketData and WowMarketData.ts and (time() - WowMarketData.ts) < SKIP_DATA_AGE
+  for id, it in pairs((WowMarketData or {}).items or {}) do
     local r = results[id] or analyze(id)
-    if r.state ~= "nobase" then ids[#ids + 1] = id end
+    if r.state ~= "nobase" and not excluded(id) then
+      local curMin = it.cur and it.cur.min
+      if fresh and curMin and r.maxBuy and r.maxBuy > 0 and curMin > r.maxBuy * SKIP_ABOVE then
+        skipped[id] = true
+      else
+        ids[#ids + 1] = id
+      end
+    end
   end
   -- most promising first, so the top of the list is live within seconds
   table.sort(ids, function(a, b)
@@ -349,10 +392,13 @@ purchaseEvents:SetScript("OnEvent", function(_, event, a, b)
     local id = pending and pending.id
     if pending then
       noteBuy(id, pending.qty, pending.base)
+      consumeLots(id, pending.qty)
       ns.say(string.format("구매 완료: %s %s개, 총 %s", results[id].name, BreakUpLargeNumbers(pending.qty), money(pending.total)))
+      results[id] = analyze(id) -- updated at once from what we know we just bought
+      resort()
     end
     endPurchase()
-    if id then M.Scan({ id }, true) end
+    if id then M.Scan({ id }, true) end -- confirm with a real search in the background
     M.SelectNext(id)
   elseif event == "COMMODITY_PURCHASE_FAILED" then
     ns.say(color("e5604f", "구매 실패. 매물이 바뀌었을 수 있어 다시 조회합니다."))
@@ -469,6 +515,7 @@ end
 
 local function rowValues(r)
   local v = { state = STATE_TEXT[r.state] or "" }
+  if r.state == "unscanned" and skipped[r.id] then v.state = grey("건너뜀") end
   v.name = nameText(r)
   if r.viaProcess then v.name = v.name .. " " .. color("d9824b", "감정") end
   v.maxBuy = fmtG(r.maxBuy)
@@ -540,6 +587,11 @@ function M.Select(id)
   local r = id and results[id]
   if frame and r then
     frame.qtyBox:SetText(buyable(r) and tostring(r.qty) or "")
+  end
+  -- not scanned (skipped, or the scan never got to it): look it up now, ahead of the queue
+  if r and r.state == "unscanned" and not (current and current.id == id) then
+    skipped[id] = nil
+    M.Scan({ id }, true)
   end
   M.Refresh()
 end
@@ -623,7 +675,7 @@ function M.UpdateBuyBox()
     lines[#lines + 1] = grey(table.concat(notes, " · "))
   else
     fb.button:Disable()
-    lines[#lines + 1] = grey(r.state == "unscanned" and "아직 조회 전입니다. [다시 조회]를 누르세요."
+    lines[#lines + 1] = grey(r.state == "unscanned" and "조회 중입니다…"
       or r.state == "nobase" and "매수 기준이 없습니다 (기록·TSM 데이터 없음)."
       or r.state == "empty" and "지금 매물이 없습니다."
       or r.state == "stocked" and string.format("이미 %s개 보유 — %d일치 %s개를 채웠습니다%s.", BreakUpLargeNumbers(r.held),
@@ -659,6 +711,9 @@ function M.RefreshBuy()
   local scanText = scanning()
     and string.format("조회 중 %d / %d", scanDone, math.max(scanTotal, scanDone))
     or (lastScanAt > 0 and ("마지막 전체 조회 " .. ns.ago(lastScanAt)) or "조회 전")
+  local nSkip = 0
+  for id in pairs(skipped) do if not excluded(id) then nSkip = nSkip + 1 end end
+  if nSkip > 0 then scanText = scanText .. string.format(" · 비싸서 건너뜀 %d", nSkip) end
   frame.summary:SetText(string.format("매수 %d개 · 예상 이익 합계 %s   %s", buyCount, color("19c37d", money(buyProfit)), grey(scanText)))
   frame.scanBtn:SetText(scanning() and "조회 중…" or "다시 조회")
   frame.scanBtn:SetEnabled(not scanning())
@@ -1167,6 +1222,46 @@ local function buildFrame()
   local l3 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   l3:SetPoint("LEFT", pc, "RIGHT", 2, 0)
   l3:SetText("감정")
+
+  -- 분류: categories you never buy are hidden from the list and left out of every scan
+  local catBtn = CreateFrame("Button", nil, bv, "UIPanelButtonTemplate")
+  catBtn:SetSize(64, 22)
+  catBtn:SetPoint("LEFT", l3, "RIGHT", 12, 0)
+  frame.catBtn = catBtn
+  local function catLabel()
+    local n = 0
+    for _, v in pairs(mdb().skipCats) do if v then n = n + 1 end end
+    catBtn:SetText(n > 0 and string.format("분류 -%d", n) or "분류")
+  end
+  catLabel()
+  local CAT_ORDER = { "광석", "보석", "부산물", "약초", "영약", "물약", "음식", "티끌", "기타" }
+  catBtn:SetScript("OnClick", function(self)
+    local present, seen = {}, {}
+    for _, it in pairs((WowMarketData or {}).items or {}) do
+      if it.c and it.c ~= "" then seen[it.c] = true end
+    end
+    for _, c in ipairs(CAT_ORDER) do if seen[c] then present[#present + 1] = c seen[c] = nil end end
+    for c in pairs(seen) do present[#present + 1] = c end
+    if not (MenuUtil and MenuUtil.CreateContextMenu) then return end
+    MenuUtil.CreateContextMenu(self, function(_, root)
+      root:CreateTitle("시세판에 넣을 분류")
+      for _, c in ipairs(present) do
+        root:CreateCheckbox(c, function() return not mdb().skipCats[c] end, function()
+          local s = mdb().skipCats
+          s[c] = (not s[c]) or nil
+          catLabel()
+          resort()
+          M.Refresh()
+        end)
+      end
+    end)
+  end)
+  catBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText("체크를 끈 분류는 목록에서 빠지고 조회도 하지 않습니다", 1, 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  catBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   frame.list = buildTable(bv, COLS, rows, function(id) M.Select(id) end,
     function(delta) offset = math.max(0, offset - delta * 3) end)
