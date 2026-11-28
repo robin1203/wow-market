@@ -23,6 +23,7 @@ local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseS
 -- minDaily: items selling fewer units per day than this are "판매 느림" and ranked below real buys
 local MDEFAULTS = { net = 10, days = 3, process = true, duration = 2, share = 25, minDaily = 50 }
 local UNKNOWN_SALES_SHARE = 0.10 -- buy cap when daily sales are unknown: 10% of what is listed
+local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much to be recommended
 
 local M = {}
 ns.market = M
@@ -622,8 +623,9 @@ local SCOLS = {
   { key = "state", title = "판단", x = 690, w = 60, justify = "LEFT" },
 }
 local DURATION_TEXT = { [1] = "12시간", [2] = "24시간", [3] = "48시간" }
-local SSTATE_RANK = { good = 0, sell = 1, hold = 2, unscanned = 3, nobase = 4 }
+local SSTATE_RANK = { process = 0, good = 1, sell = 2, hold = 3, unscanned = 4, nobase = 5 }
 local SSTATE_TEXT = {
+  process = color("d9824b", "감정 유리"),
   good = color("ff8a5b", "판매 적기"),
   sell = color("e0b54a", "판매 가능"),
   hold = color("e5604f", "보류"),
@@ -715,6 +717,21 @@ local function sellAnalyze(id, b)
     s.state, s.suggest = "sell", target
   end
   s.value = s.count * s.suggest
+
+  -- Selling the ore now vs prospecting it and selling what comes out.
+  -- Compare what actually reaches you per unit: the listing price after the 5% cut against the
+  -- processing value (gem prices × yields, already after the cut). Prospecting wins only with a
+  -- small margin to spare, because it takes time and the gems still have to sell.
+  local pv = mdb().process and ns.processValue(id) or nil
+  if pv then
+    s.pv = pv
+    s.sellNet = math.min(target, s.suggest) * (1 - ns.AH_CUT) -- what selling right now would bring
+    s.procGain = pv / s.sellNet - 1
+    if s.procGain > PROCESS_MARGIN then
+      s.state = "process"
+      s.value = s.count * pv / (1 - ns.AH_CUT) -- sort by comparable gross value
+    end
+  end
   return s
 end
 
@@ -734,7 +751,7 @@ end
 
 local function sellRowValues(s)
   return {
-    name = nameText(s),
+    name = nameText(s) .. (s.pv and (" " .. color("d9824b", "감정")) or ""),
     state = SSTATE_TEXT[s.state] or "",
     count = BreakUpLargeNumbers(s.count),
     min = s.min and fmtG(s.min) or (s.state == "unscanned" and grey("–") or grey("없음")),
@@ -784,6 +801,16 @@ function M.UpdateSellBox()
       BreakUpLargeNumbers(s.wall or 0), s.alreadyLowest and color("19c37d", " · 내 매물이 이미 최저가") or "")
     lines[#lines + 1] = grey(string.format("평소가 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
       (s.floor and s.floor > 0) and fmtG(s.floor) or "–"))
+    if s.pv and s.sellNet then
+      local diff = (s.pv - s.sellNet) * s.count
+      if s.state == "process" then
+        lines[#lines + 1] = color("d9824b", string.format("감정하면 개당 %s, 지금 팔면 개당 %s → 감정이 %+.0f%% 이득 (보유 %s개면 약 %s 더)",
+          fmtG(s.pv), fmtG(s.sellNet), s.procGain * 100, BreakUpLargeNumbers(s.count), money(diff)))
+      else
+        lines[#lines + 1] = grey(string.format("감정하면 개당 %s (지금 팔면 %s) — 지금 파는 쪽이 %s",
+          fmtG(s.pv), fmtG(s.sellNet), s.procGain < 0 and string.format("%.0f%% 유리", -s.procGain * 100) or "비슷함"))
+      end
+    end
     sb.button:SetEnabled(not posting)
   end
   local price = parseGold(frame.priceBox:GetText())
