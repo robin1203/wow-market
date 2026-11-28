@@ -171,6 +171,21 @@ local function tsmValue(source, itemID)
   return nil
 end
 
+-- What the units you hold cost you. TSM SmartAvgBuy = average of your most recent purchases that
+-- add up to what you currently own (i.e. the cost of your current stock). If there is none (you
+-- hold none, or TSM has no matching purchases) fall back to AvgBuy = average of all recorded
+-- purchases. Returns value, isSmart.
+local function myCost(itemID)
+  local v = tsmValue("SmartAvgBuy", itemID)
+  if v then return v, true end
+  v = tsmValue("AvgBuy", itemID)
+  if v then return v, false end
+  return nil, nil
+end
+local function myCostLabel(isSmart)
+  return isSmart and "내 보유분 매입가 (TSM)" or "내 평균 매입 (TSM 전체 구매)"
+end
+
 -- Provisional bands from TSM while our own 14-day history is too short (or for untracked items).
 -- Centre = TSM historical price; the band edges follow the same shape as our percentile rules:
 -- 적극 매수 ≤ 86.4% (= 0.95 / 1.10), 매수 ≤ 92%, 비쌈 > 108%, 판매 적기 ≥ 115%.
@@ -343,9 +358,9 @@ local function addTooltip(tt, itemID)
     tt:AddDoubleLine(grey(string.format("감정 가치 (내 기록 %s개)", BreakUpLargeNumbers(sample))),
       "|cffffffff" .. fmtG(pv) .. "|r" .. (cost and ("  " .. fmtPct(pv / cost - 1, false)) or ""))
   end
-  local myBuy = tsmValue("AvgBuy", itemID)
+  local myBuy, smart = myCost(itemID)
   if myBuy then
-    tt:AddDoubleLine(grey("내 평균 매입 (TSM)"), color("b28cff", fmtG(myBuy)))
+    tt:AddDoubleLine(grey(myCostLabel(smart)), color("b28cff", fmtG(myBuy)))
   end
   tt:Show()
 end
@@ -486,8 +501,8 @@ local function buildPanel()
     else
       t[#t + 1] = grey("매수 기준이 아직 없습니다 (기록 2일 필요)")
     end
-    local myBuy = tsmValue("AvgBuy", itemID)
-    if myBuy and #t < #self.lines then t[#t + 1] = "내 평균 매입 (TSM) " .. color("b28cff", fmtG(myBuy)) end
+    local myBuy, smart = myCost(itemID)
+    if myBuy and #t < #self.lines then t[#t + 1] = myCostLabel(smart) .. " " .. color("b28cff", fmtG(myBuy)) end
     local perDay = tsmValue("DBRegionSoldPerDay", itemID)
     if perDay and #t < #self.lines then
       t[#t + 1] = grey("지역 하루 판매 (TSM) ") .. BreakUpLargeNumbers(math.floor(perDay + 0.5)) .. grey("개")
@@ -675,6 +690,7 @@ ns.resolveItem = resolveItem
 ns.processValue = processValue
 ns.captureCommodity = captureCommodity
 ns.tsmValue = tsmValue
+ns.myCost = myCost
 ns.fmtG = fmtG
 ns.fmtPct = fmtPct
 ns.color = color

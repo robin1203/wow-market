@@ -610,7 +610,8 @@ end
 -- suggested listing price and a floor you probably shouldn't go below. [올리기] posts it.
 --   suggested = just under the current lowest (whole silver), or your own price if you already
 --               hold the lowest listing; never below the floor
---   floor     = max(your break-even from TSM AvgBuy / 0.95, the usual cheap end = 14-day p25)
+--   floor     = max(your break-even = cost of the units you hold (TSM SmartAvgBuy, else AvgBuy) / 0.95,
+--               the usual cheap end = 14-day p25)
 --               — in a clear downtrend only the break-even (waiting may not bring it back)
 local SCOLS = {
   { key = "name", title = "품목", x = 34, w = 190, justify = "LEFT" },
@@ -672,7 +673,7 @@ local function sellAnalyze(id, b)
     id = id, bag = b.bag, slot = b.slot, count = b.count, prov = prov,
     name = (it and it.n) or C_Item.GetItemNameByID(id) or ("item " .. id), rank = it and it.r,
   }
-  s.myBuy = ns.tsmValue("AvgBuy", id)
+  s.myBuy, s.myBuySmart = ns.myCost(id)
   s.breakeven = s.myBuy and math.ceil(s.myBuy / (1 - ns.AH_CUT)) or nil
   s.perDay = ns.tsmValue("DBRegionSoldPerDay", id) or (it and it.sd)
   if not it or not it.b or not it.b.min then
@@ -758,7 +759,8 @@ local function sellRowValues(s)
     wall = s.wall and BreakUpLargeNumbers(s.wall) or "",
     suggest = s.suggest and (s.alreadyLowest and color("19c37d", fmtG(s.suggest)) or fmtG(s.suggest)) or "",
     floor = (s.floor and s.floor > 0) and fmtG(s.floor) or grey("–"),
-    myBuy = s.myBuy and color("b28cff", fmtG(s.myBuy)) or grey("–"),
+    -- "*" = not the cost of what you hold, but the average of all recorded purchases
+    myBuy = s.myBuy and (color("b28cff", fmtG(s.myBuy)) .. (s.myBuySmart and "" or grey("*"))) or grey("–"),
   }
 end
 
@@ -820,7 +822,8 @@ function M.UpdateSellBox()
     local l = "팔리면 " .. money(net) .. grey(" (수수료 5% 제외)")
     if s.myBuy then
       local p = net - qty * s.myBuy
-      l = l .. "  내 매입가 대비 " .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p)))
+      l = l .. (s.myBuySmart and "  보유분 매입가 대비 " or "  전체 구매 평균 대비 ")
+        .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p)))
     end
     lines[#lines + 1] = l
     if s.perDay and s.perDay > 0 then
