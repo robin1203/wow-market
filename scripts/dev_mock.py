@@ -97,6 +97,7 @@ def main():
                   for i, s in summary.items() if s.get("min") is not None},
     })
     collect.build_daily(data_dir, datetime.fromtimestamp(ts, collect.KST).strftime("%Y-%m-%d"))
+    collect.save_json(os.path.join(data_dir, "signals.json"), collect.build_signals(data_dir, ts))
     collect.save_json(os.path.join(data_dir, "meta.json"), {})
     print(f"가짜 데이터 생성 완료: {data_dir}")
     print(f"판매량 검증: 실제 {true_sold:,}개 / 추정 {est_sold:,}개 ({est_sold / max(true_sold, 1):.1%})")

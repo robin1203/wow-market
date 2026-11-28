@@ -288,6 +288,84 @@ def build_daily(data_dir, today):
     return written
 
 
+SIGNAL_KEYS = ("min", "p500", "p1000", "p5000")
+SIGNAL_WINDOW_DAYS = 14
+TREND_LONG_DAYS = 28
+MIN_SIGNAL_SNAPS = 48  # ~2 days of hourly snapshots before percentiles mean anything
+
+
+def percentile(sorted_vals, q):
+    """Linear-interpolated percentile of an already sorted list."""
+    if not sorted_vals:
+        return None
+    pos = (len(sorted_vals) - 1) * q
+    lo = math.floor(pos)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    return round(sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (pos - lo))
+
+
+def build_signals(data_dir, now_ts):
+    """Price bands per item and purchase size, shared by the site and an in-game addon.
+
+    For each price measure (min and the cost of buying 500/1000/5000 units) over the last
+    14 days: median (= usual price) and the 10/25/75/90th percentiles. The buy thresholds are
+    derived from these in the site so the rules can change without re-collecting.
+    Trend = 7-day median / 28-day median of p500 (below 1 = prices drifting down).
+    """
+    hourly_dir = os.path.join(data_dir, "hourly")
+    if not os.path.isdir(hourly_dir):
+        return None
+    since_long = now_ts - TREND_LONG_DAYS * 86400
+    since_win = now_ts - SIGNAL_WINDOW_DAYS * 86400
+    since_7 = now_ts - 7 * 86400
+    first_day = datetime.fromtimestamp(since_long, KST).strftime("%Y-%m-%d")
+    series = defaultdict(lambda: defaultdict(list))  # id -> key -> [(ts, value)]
+    flow = defaultdict(lambda: [0, 0])  # id -> [sold units, seconds covered] over 7 days
+    last_ts = {}
+    for name in sorted(os.listdir(hourly_dir)):
+        if not name.endswith(".csv") or name[:-4] < first_day:
+            continue
+        with open(os.path.join(hourly_dir, name), encoding="utf-8") as f:
+            for row in csv.DictReader(f):
+                ts, iid = int(row["ts"]), int(row["id"])
+                if ts < since_long or ts > now_ts:
+                    continue
+                for k in SIGNAL_KEYS:
+                    v = _num(row.get(k))
+                    if v is not None:
+                        series[iid][k].append((ts, v))
+                sold = _num(row.get("sold"))
+                if ts >= since_7 and sold is not None and iid in last_ts:
+                    flow[iid][0] += sold
+                    flow[iid][1] += ts - last_ts[iid]
+                last_ts[iid] = ts
+    items = {}
+    for iid, by_key in series.items():
+        entry = {"bands": {}}
+        for k, pts in by_key.items():
+            win = sorted(v for t, v in pts if t >= since_win)
+            if len(win) < MIN_SIGNAL_SNAPS:
+                continue
+            entry["bands"][k] = {
+                "p10": percentile(win, 0.10), "p25": percentile(win, 0.25),
+                "med": percentile(win, 0.50),
+                "p75": percentile(win, 0.75), "p90": percentile(win, 0.90),
+                "n": len(win),
+            }
+        p500 = by_key.get("p500", [])
+        recent = sorted(v for t, v in p500 if t >= since_7)
+        longer = sorted(v for t, v in p500)
+        span_days = (p500[-1][0] - p500[0][0]) / 86400 if len(p500) > 1 else 0
+        if recent and longer and span_days >= 10:
+            entry["trend"] = round(percentile(recent, 0.5) / percentile(longer, 0.5), 3)
+        sold, secs = flow[iid]
+        if secs >= 12 * 3600:
+            entry["sold_day"] = round(sold / secs * 86400)
+        if entry["bands"]:
+            items[str(iid)] = entry
+    return {"ts": now_ts, "window_days": SIGNAL_WINDOW_DAYS, "items": items}
+
+
 def update_meta(data_dir, tracked_ids, limit=40):
     """Fetch icon + official name for tracked items we have not seen yet."""
     import wowapi
@@ -371,6 +449,11 @@ def main():
     written = build_daily(args.data_dir, today)
     if written:
         print(f"일별 요약 추가: {', '.join(written)}")
+
+    signals = build_signals(args.data_dir, ts)
+    if signals is not None:
+        save_json(os.path.join(args.data_dir, "signals.json"), signals)
+        print(f"매수 기준 계산: {len(signals['items'])}개 품목")
 
     if not args.commodities_file:
         n = update_meta(args.data_dir, sorted(tracked))
