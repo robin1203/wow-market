@@ -10,6 +10,7 @@
 --                 or, for ore with recorded prospecting yields, the processing value if higher
 --   max buy     = sell value / (1 + target net margin)
 --   buy         = every listed unit at or below max buy, capped at daily sales × days of stock
+--                 minus what you already hold (TSM all characters + warband bank)
 --   profit      = units × sell value − cost
 
 local ADDON_NAME, ns = ...
@@ -47,6 +48,49 @@ local fmtG, color, grey = ns.fmtG, ns.color, ns.grey
 
 local function money(c)
   return c and GetMoneyString(math.floor(c + 0.5), true) or "–"
+end
+
+-- ------------------------------------------------------------------ what you already hold
+-- The buy cap is "days of stock you can sell", so units you already own count against it.
+-- TSM (all characters: bags, bank, mail, auctions) + warband bank; without TSM this character only.
+local function inventoryCount(id)
+  local ok, withWarband = pcall(C_Item.GetItemCount, id, true, false, true, true)
+  local ok2, charOnly = pcall(C_Item.GetItemCount, id, true, false, true, false)
+  withWarband = ok and withWarband or 0
+  charOnly = ok2 and charOnly or 0
+  local warband = math.max(0, withWarband - charOnly)
+  if TSM_API and TSM_API.GetPlayerTotals then
+    local okT, a, b, c, d = pcall(TSM_API.GetPlayerTotals, "i:" .. id)
+    if okT and type(a) == "number" then
+      return (a or 0) + (b or 0) + (c or 0) + (d or 0) + warband, true
+    end
+  end
+  return withWarband, false
+end
+
+-- AH purchases land in the mailbox, which inventory may not see yet: remember this session's buys
+-- until the inventory count catches up.
+local sessionBuys = {} -- id -> { base = inventory before, qty = bought so far, at = time }
+local function held(id)
+  local n, viaTSM = inventoryCount(id)
+  local b = sessionBuys[id]
+  if b then
+    if n >= b.base + b.qty or time() - b.at > 3600 then
+      sessionBuys[id] = nil
+    else
+      return b.base + b.qty, viaTSM
+    end
+  end
+  return n, viaTSM
+end
+-- base = inventory count taken before the purchase started (so it can't already include it)
+local function noteBuy(id, qty, base)
+  local b = sessionBuys[id]
+  if b then
+    b.qty, b.at = b.qty + qty, time()
+  else
+    sessionBuys[id] = { base = base or (inventoryCount(id)), qty = qty, at = time() }
+  end
 end
 
 -- ------------------------------------------------------------------ analysis
@@ -91,6 +135,9 @@ local function analyze(id)
     cap = math.max(1, math.floor((L.total or 0) * UNKNOWN_SALES_SHARE))
     r.unknownSales = true
   end
+  r.fullCap = cap
+  r.held, r.heldTSM = held(id)
+  cap = math.max(0, cap - r.held)
   -- units at or below `limit`, capped; returns quantity, cost, and how many were below the limit
   local function take(limit)
     local q, cost, below = 0, 0, 0
@@ -146,13 +193,15 @@ local function analyze(id)
   r.more = (not L.full) and L.lots[#L.lots] and L.lots[#L.lots][1] <= maxBuy
   if q > 0 then
     r.state = (perDay and perDay > 0 and perDay < cfg.minDaily) and "slow" or "buy"
+  elseif cap == 0 and below > 0 then
+    r.state = "stocked" -- cheap enough, but you already hold days' worth
   else
     r.state = L.total == 0 and "empty" or "none"
   end
   return r
 end
 
-local STATE_RANK = { buy = 0, slow = 1, unscanned = 2, none = 3, empty = 4, nobase = 5 }
+local STATE_RANK = { buy = 0, slow = 1, stocked = 2, unscanned = 3, none = 4, empty = 5, nobase = 6 }
 local function buyable(r) return r and (r.state == "buy" or r.state == "slow") end
 local function resort()
   wipe(order)
@@ -299,6 +348,7 @@ purchaseEvents:SetScript("OnEvent", function(_, event, a, b)
   elseif event == "COMMODITY_PURCHASE_SUCCEEDED" then
     local id = pending and pending.id
     if pending then
+      noteBuy(id, pending.qty, pending.base)
       ns.say(string.format("구매 완료: %s %s개, 총 %s", results[id].name, BreakUpLargeNumbers(pending.qty), money(pending.total)))
     end
     endPurchase()
@@ -321,7 +371,7 @@ function M.StartPurchase()
   local qty = frame and tonumber(frame.qtyBox:GetText())
   if not buyable(r) or not qty or qty < 1 then return end
   if pending then return end
-  pending = { id = r.id, qty = qty, expectedUnit = r.avg, maxBuy = r.maxBuy }
+  pending = { id = r.id, qty = qty, expectedUnit = r.avg, maxBuy = r.maxBuy, base = (inventoryCount(r.id)) }
   C_AuctionHouse.StartCommoditiesPurchase(r.id, qty)
   setStatus(grey("게임에서 최종 가격을 받는 중…"))
 end
@@ -405,6 +455,7 @@ local STATE_TEXT = {
   buy = color("19c37d", "매수"),
   slow = color("e0b54a", "판매 느림"),
   unscanned = grey("조회 전"),
+  stocked = color("9fb3c8", "재고 충분"),
   none = grey("상한 초과"),
   empty = grey("매물 없음"),
   nobase = grey("기준 없음"),
@@ -435,6 +486,9 @@ local function rowValues(r)
     v.avg = fmtG(r.avg)
     v.profit = g("+" .. fmtG(r.profit))
     v.roi = g(string.format("%.0f%%", r.roi * 100))
+  elseif r.state == "stocked" then
+    v.qty = grey("0")
+    v.avg = r.min and fmtG(r.min) or ""
   elseif r.state == "unscanned" then
     v.avg = r.min and grey(fmtG(r.min)) or ""
     v.roi = r.prelim and grey(string.format("%.0f%%", r.prelim * 100)) or ""
@@ -541,6 +595,10 @@ function M.UpdateBuyBox()
       fb.button:Disable()
     end
     local notes = {}
+    if r.held and r.held > 0 then
+      notes[#notes + 1] = string.format("보유 %s개%s 제외 (%d일치 %s개 중)", BreakUpLargeNumbers(r.held),
+        r.heldTSM and " (TSM 전체 캐릭터)" or "", mdb().days, BreakUpLargeNumbers(r.fullCap))
+    end
     if r.unknownSales then
       notes[#notes + 1] = color("e0b54a", "판매량 정보 없음 — 올라온 물량의 10%까지만")
     else
@@ -568,6 +626,8 @@ function M.UpdateBuyBox()
     lines[#lines + 1] = grey(r.state == "unscanned" and "아직 조회 전입니다. [다시 조회]를 누르세요."
       or r.state == "nobase" and "매수 기준이 없습니다 (기록·TSM 데이터 없음)."
       or r.state == "empty" and "지금 매물이 없습니다."
+      or r.state == "stocked" and string.format("이미 %s개 보유 — %d일치 %s개를 채웠습니다%s.", BreakUpLargeNumbers(r.held),
+        mdb().days, BreakUpLargeNumbers(r.fullCap), r.heldTSM and " (TSM 전체 캐릭터)" or "")
       or string.format("지금 최저가 %s가 매수 상한 %s보다 비쌉니다.", fmtG(r.min), fmtG(r.maxBuy)))
   end
   fb.detail:SetText(table.concat(lines, "\n"))
