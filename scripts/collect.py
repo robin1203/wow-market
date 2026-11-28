@@ -1,16 +1,33 @@
 """Collect one commodity-auction snapshot for the tracked items.
 
 Writes into the data directory (the `data` branch in GitHub):
-  hourly/YYYY-MM-DD.csv   ts,id,min,p500,qty,n          (one row per item per snapshot, KST date)
-  daily/YYYY-MM.csv       date,id,low,min,p500,qty      (averages of finished days, for long ranges)
+  hourly/YYYY-MM-DD.csv   one row per item per snapshot (KST date), columns = HOURLY_HEADER
+  daily/YYYY-MM.csv       one row per item per finished day, columns = DAILY_HEADER
   latest.json             latest snapshot + recent snapshot times
   meta.json               item icons / names fetched from the API
 
+And outside the data branch (kept between runs by the Actions cache):
+  --state-file            the previous snapshot's order book for tracked items, used to
+                          estimate how many units sold / were newly listed between snapshots
+
 Prices are in copper (1g = 10000c).
+
+Columns
+  min        cheapest unit price
+  p100..p5000  average unit price when buying the cheapest N units (blank if fewer than N listed;
+             p500 falls back to "everything listed" for backwards compatibility)
+  mv         market value: robust average of the cheapest 15-30% of supply (similar idea to TSM)
+  qty / n    total units listed / number of listings
+  w5 / w10   units listed within +5% / +10% of the cheapest price ("the wall")
+  sold       estimated units bought since the previous snapshot (see estimate_flow)
+  add        units in listings that are new since the previous snapshot
+  gone       units in listings that disappeared (sold + cancelled + expired)
 """
 import argparse
 import csv
+import gzip
 import json
+import math
 import os
 import sys
 from collections import defaultdict
@@ -19,11 +36,16 @@ from datetime import datetime, timedelta, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 KST = timezone(timedelta(hours=9))
-BUY_QTY = 500  # "500개 살 때 평균 단가"
-HOURLY_HEADER = ["ts", "id", "min", "p500", "qty", "n"]
-DAILY_HEADER = ["date", "id", "low", "min", "p500", "qty"]
+DEPTHS = (100, 500, 1000, 5000)
+HOURLY_HEADER = ["ts", "id", "min", "p500", "qty", "n",
+                 "mv", "p100", "p1000", "p5000", "w5", "w10", "sold", "add", "gone"]
+DAILY_HEADER = ["date", "id", "low", "high", "min", "p500", "mv", "qty", "w5",
+                "sold", "add", "snaps", "flow_snaps"]
+# A previous book older than this is not compared (too many expiries / relists in between).
+MAX_FLOW_GAP = 6 * 3600
 
 
+# ---------------------------------------------------------------- io helpers
 def load_json(path, default):
     try:
         with open(path, encoding="utf-8-sig") as f:  # tolerate a BOM from Windows editors
@@ -42,50 +64,184 @@ def save_json(path, obj, compact=True):
         f.write("\n")
 
 
-def summarize(auctions, tracked):
-    """Per tracked item: min price, avg price for the cheapest 500, total qty, listing count."""
-    by_item = defaultdict(list)
-    for a in auctions:
-        iid = a.get("item", {}).get("id")
-        if iid in tracked and a.get("unit_price"):
-            by_item[iid].append((a["unit_price"], a.get("quantity", 0)))
-    out = {}
-    for iid, lots in by_item.items():
-        lots.sort()
-        need, cost, got = BUY_QTY, 0, 0
-        for price, q in lots:
-            take = min(q, need)
-            cost += take * price
-            got += take
-            need -= take
-            if need <= 0:
-                break
-        out[iid] = {
-            "min": lots[0][0],
-            "p500": round(cost / got) if got else lots[0][0],
-            "qty": sum(q for _, q in lots),
-            "n": len(lots),
-        }
-    return out
+def load_state(path):
+    if not path or not os.path.exists(path):
+        return None
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
 
 
-def append_hourly(data_dir, ts, summary):
-    day = datetime.fromtimestamp(ts, KST).strftime("%Y-%m-%d")
-    path = os.path.join(data_dir, "hourly", f"{day}.csv")
+def save_state(path, ts, books):
+    if not path:
+        return
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    data = {"ts": ts, "books": {str(i): {str(a): [p, q] for a, (p, q) in b.items()} for i, b in books.items()}}
+    with gzip.open(path, "wt", encoding="utf-8") as f:
+        json.dump(data, f, separators=(",", ":"))
+
+
+def ensure_header(path, header):
+    """Rewrite an existing CSV with a newer header (old rows get blank new columns)."""
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as f:
+        first = f.readline().strip().split(",")
+    if first == header:
+        return
+    with open(path, encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    with open(path, "w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow(header)
+        for r in rows:
+            w.writerow([r.get(h, "") or "" for h in header])
+
+
+def append_rows(path, header, rows):
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    ensure_header(path, header)
     new = not os.path.exists(path)
     with open(path, "a", encoding="utf-8", newline="") as f:
         w = csv.writer(f, lineterminator="\n")
         if new:
-            w.writerow(HOURLY_HEADER)
-        for iid in sorted(summary):
-            s = summary[iid]
-            w.writerow([ts, iid, s["min"], s["p500"], s["qty"], s["n"]])
+            w.writerow(header)
+        for r in rows:
+            w.writerow(["" if r.get(h) is None else r.get(h) for h in header])
+
+
+# ---------------------------------------------------------------- metrics
+def group_books(auctions, tracked):
+    """{item_id: {auction_id: (unit_price, quantity)}} for tracked items."""
+    books = defaultdict(dict)
+    for a in auctions:
+        iid = a.get("item", {}).get("id")
+        price = a.get("unit_price")
+        if iid in tracked and price:
+            books[iid][a.get("id")] = (price, a.get("quantity", 0))
+    return books
+
+
+def depth_price(lots, n):
+    """Average unit price for buying the cheapest n units, or None if fewer are listed."""
+    need, cost = n, 0
+    for price, q in lots:
+        take = min(q, need)
+        cost += take * price
+        need -= take
+        if need <= 0:
+            return round(cost / n)
+    return None
+
+
+def market_value(lots):
+    """Robust 'typical cheap price': cheapest 15-30% of supply, stop at a >20% price jump,
+    drop points beyond 1.5 standard deviations, quantity-weighted mean of the rest."""
+    total = sum(q for _, q in lots)
+    if total <= 0:
+        return None
+    lo, hi = math.ceil(total * 0.15), math.floor(total * 0.30)
+    picked, cum, prev = [], 0, None
+    for price, q in lots:
+        if cum >= lo and (cum >= hi or (prev is not None and price > prev * 1.2)):
+            break
+        picked.append((price, q))
+        cum += q
+        prev = price
+    w = sum(q for _, q in picked)
+    mean = sum(p * q for p, q in picked) / w
+    sd = math.sqrt(sum(q * (p - mean) ** 2 for p, q in picked) / w)
+    kept = [(p, q) for p, q in picked if abs(p - mean) <= 1.5 * sd] or picked
+    return round(sum(p * q for p, q in kept) / sum(q for _, q in kept))
+
+
+def summarize_book(book):
+    lots = sorted(book.values())
+    mn = lots[0][0]
+    qty = sum(q for _, q in lots)
+    s = {
+        "min": mn,
+        "qty": qty,
+        "n": len(lots),
+        "mv": market_value(lots),
+        "w5": sum(q for p, q in lots if p <= mn * 1.05),
+        "w10": sum(q for p, q in lots if p <= mn * 1.10),
+    }
+    for d in DEPTHS:
+        s[f"p{d}"] = depth_price(lots, d)
+    if s["p500"] is None:  # thin market: average of everything listed
+        s["p500"] = round(sum(p * q for p, q in lots) / qty) if qty else mn
+    return s
+
+
+def estimate_flow(prev, cur):
+    """Estimate units bought between two snapshots of one item's listings.
+
+    Commodity buyers always take the cheapest listings first, so:
+      - a listing whose quantity went down was partly bought            -> sold
+      - a listing that vanished while priced at/below today's cheapest
+        price was almost certainly bought (nobody cancels the best price) -> sold
+      - a listing that vanished while priced above today's cheapest
+        was most likely cancelled (undercut) or expired                 -> not counted
+    """
+    cur_min = min((p for p, _ in cur.values()), default=math.inf)
+    sold = gone = add = 0
+    for aid, (p, q) in prev.items():
+        now = cur.get(aid)
+        if now is None:
+            gone += q
+            if p <= cur_min:
+                sold += q
+        elif now[1] < q:
+            sold += q - now[1]
+    for aid, (p, q) in cur.items():
+        if aid not in prev:
+            add += q
+    return sold, add, gone
+
+
+def summarize(auctions, tracked, prev_books=None):
+    """Per tracked item summary. prev_books (same shape as group_books) enables sold/add/gone."""
+    books = group_books(auctions, tracked)
+    out = {}
+    for iid, book in books.items():
+        s = summarize_book(book)
+        if prev_books is not None:
+            prev = prev_books.get(iid)
+            if prev is not None:
+                s["sold"], s["add"], s["gone"] = estimate_flow(prev, book)
+        out[iid] = s
+    if prev_books is not None:
+        # tracked item that sold out completely since last time
+        for iid, prev in prev_books.items():
+            if iid in tracked and iid not in out and prev:
+                sold, _, gone = estimate_flow(prev, {})
+                out[iid] = {"min": None, "qty": 0, "n": 0, "sold": sold, "add": 0, "gone": gone}
+    return out, books
+
+
+# ---------------------------------------------------------------- files
+def append_hourly(data_dir, ts, summary):
+    day = datetime.fromtimestamp(ts, KST).strftime("%Y-%m-%d")
+    path = os.path.join(data_dir, "hourly", f"{day}.csv")
+    rows = []
+    for iid in sorted(summary):
+        s = summary[iid]
+        if s.get("min") is None:  # nothing listed: no price row (the site shows a gap)
+            continue
+        rows.append({"ts": ts, "id": iid, **s})
+    append_rows(path, HOURLY_HEADER, rows)
     return path
 
 
+def _num(v):
+    return int(v) if v not in (None, "") else None
+
+
 def build_daily(data_dir, today):
-    """Average every finished day (KST) that is not yet in daily/YYYY-MM.csv."""
+    """Summarize every finished day (KST) that is not yet in daily/YYYY-MM.csv."""
     hourly_dir = os.path.join(data_dir, "hourly")
     if not os.path.isdir(hourly_dir):
         return []
@@ -103,25 +259,30 @@ def build_daily(data_dir, today):
             done_cache[month] = done
         if day in done_cache[month]:
             continue
-        acc = defaultdict(lambda: {"low": None, "min": [], "p500": [], "qty": []})
+        acc = defaultdict(lambda: defaultdict(list))
         with open(os.path.join(hourly_dir, f"{day}.csv"), encoding="utf-8") as f:
             for row in csv.DictReader(f):
                 a = acc[int(row["id"])]
-                mn = int(row["min"])
-                a["low"] = mn if a["low"] is None else min(a["low"], mn)
-                a["min"].append(mn)
-                a["p500"].append(int(row["p500"]))
-                a["qty"].append(int(row["qty"]))
-        os.makedirs(os.path.dirname(mpath), exist_ok=True)
-        new = not os.path.exists(mpath)
-        with open(mpath, "a", encoding="utf-8", newline="") as f:
-            w = csv.writer(f, lineterminator="\n")
-            if new:
-                w.writerow(DAILY_HEADER)
-            for iid in sorted(acc):
-                a = acc[iid]
-                avg = lambda xs: round(sum(xs) / len(xs))
-                w.writerow([day, iid, a["low"], avg(a["min"]), avg(a["p500"]), avg(a["qty"])])
+                for k in ("min", "p500", "mv", "qty", "w5", "sold", "add"):
+                    v = _num(row.get(k))
+                    if v is not None:
+                        a[k].append(v)
+        avg = lambda xs: round(sum(xs) / len(xs)) if xs else None  # noqa: E731
+        rows = []
+        for iid in sorted(acc):
+            a = acc[iid]
+            if not a["min"]:
+                continue
+            rows.append({
+                "date": day, "id": iid,
+                "low": min(a["min"]), "high": max(a["min"]),
+                "min": avg(a["min"]), "p500": avg(a["p500"]), "mv": avg(a["mv"]),
+                "qty": avg(a["qty"]), "w5": avg(a["w5"]),
+                "sold": sum(a["sold"]) if a["sold"] else None,
+                "add": sum(a["add"]) if a["add"] else None,
+                "snaps": len(a["min"]), "flow_snaps": len(a["sold"]),
+            })
+        append_rows(mpath, DAILY_HEADER, rows)
         done_cache[month].add(day)
         written.append(day)
     return written
@@ -150,10 +311,16 @@ def update_meta(data_dir, tracked_ids, limit=40):
     return len(missing)
 
 
+# ---------------------------------------------------------------- main
+LATEST_FIELDS = ["min", "p500", "qty", "n", "mv", "p100", "p1000", "p5000", "w5", "w10", "sold", "add", "gone"]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--data-dir", default="data")
     ap.add_argument("--items", default="items.json")
+    ap.add_argument("--state-file", default=".state/book.json.gz",
+                    help="이전 스냅샷 호가 저장 위치 (판매량 추정용, 저장소에는 올리지 않음)")
     ap.add_argument("--commodities-file", help="테스트용: API 대신 이 JSON 파일을 사용")
     args = ap.parse_args()
 
@@ -175,16 +342,30 @@ def main():
     if latest.get("ts") == ts:
         print("새 스냅샷이 아닙니다 (이미 저장됨). 건너뜀.")
     else:
-        summary = summarize(auctions, tracked)
+        state = load_state(args.state_file)
+        prev_books = None
+        if state and 0 < ts - state.get("ts", 0) <= MAX_FLOW_GAP:
+            prev_books = {int(i): {int(a): tuple(v) for a, v in b.items()}
+                          for i, b in state.get("books", {}).items()}
+            print(f"이전 스냅샷({(ts - state['ts']) // 60}분 전)과 비교해 판매량 추정")
+        elif state:
+            print("이전 스냅샷이 너무 오래됐거나 없어서 이번에는 판매량을 추정하지 않습니다.")
+        else:
+            print("이전 스냅샷 기록이 없습니다 (첫 실행). 다음 실행부터 판매량을 추정합니다.")
+
+        summary, books = summarize(auctions, tracked, prev_books)
         path = append_hourly(args.data_dir, ts, summary)
-        print(f"{len(summary)}개 품목 기록 → {path}")
+        print(f"{sum(1 for s in summary.values() if s.get('min'))}개 품목 기록 → {path}")
         runs = [t for t in latest.get("runs", []) if t > ts - 7 * 86400] + [ts]
         save_json(latest_path, {
             "ts": ts,
             "collected_at": int(datetime.now(timezone.utc).timestamp()),
             "runs": runs,
-            "items": {str(i): [s["min"], s["p500"], s["qty"], s["n"]] for i, s in summary.items()},
+            "fields": LATEST_FIELDS,
+            "items": {str(i): [s.get(k) for k in LATEST_FIELDS]
+                      for i, s in summary.items() if s.get("min") is not None},
         })
+        save_state(args.state_file, ts, books)
 
     today = datetime.fromtimestamp(ts, KST).strftime("%Y-%m-%d")
     written = build_daily(args.data_dir, today)

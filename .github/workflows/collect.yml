@@ -41,11 +41,27 @@ jobs:
         with:
           python-version: "3.12"
 
+      # Previous snapshot's order book (for sold/new-listing estimates).
+      # Kept in the Actions cache, not in git: it changes every run and isn't worth keeping.
+      - name: 이전 스냅샷 불러오기
+        uses: actions/cache/restore@v4
+        with:
+          path: .state
+          key: book-${{ github.run_id }}
+          restore-keys: book-
+
       - name: 시세 수집
         env:
           BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
           BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
-        run: python scripts/collect.py --data-dir data --items items.json
+        run: python scripts/collect.py --data-dir data --items items.json --state-file .state/book.json.gz
+
+      - name: 이번 스냅샷 보관
+        if: hashFiles('.state/book.json.gz') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .state
+          key: book-${{ github.run_id }}
 
       - name: 저장
         working-directory: data

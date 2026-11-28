@@ -25,6 +25,16 @@
     { key: '365d', label: '1년', days: 365, src: 'daily' },
   ];
 
+  const SERIES_KEYS = ['min', 'p500', 'qty', 'mv', 'sold'];
+  // latest.json stores each item as an array; `fields` names the columns (older files had only 4).
+  const LEGACY_FIELDS = ['min', 'p500', 'qty', 'n'];
+  function latestVal(id, key) {
+    const row = state.latest?.items?.[id];
+    if (!row) return null;
+    const i = (state.latest.fields || LEGACY_FIELDS).indexOf(key);
+    return i < 0 ? null : row[i] ?? null;
+  }
+
   const $ = (id) => document.getElementById(id);
   const state = {
     items: [], categories: [], meta: {}, latest: null,
@@ -98,10 +108,12 @@
     const from = now - r.days * DAY;
     const todayStr = kstDay(now);
     const s = new Map();
-    const push = (id, t, min, p500, qty) => {
+    const num = (v) => (v === undefined || v === '' ? null : +v);
+    const push = (id, t, row) => {
       let e = s.get(id);
-      if (!e) s.set(id, (e = { t: [], min: [], p500: [], qty: [] }));
-      e.t.push(t); e.min.push(min); e.p500.push(p500); e.qty.push(qty);
+      if (!e) s.set(id, (e = { t: [], min: [], p500: [], qty: [], mv: [], sold: [] }));
+      e.t.push(t);
+      for (const k of SERIES_KEYS) e[k].push(num(row[k]));
     };
 
     if (r.src === 'hourly') {
@@ -115,7 +127,7 @@
         for (const row of parseCSV(txt)) {
           const t = +row.ts;
           if (t < from) continue;
-          push(+row.id, t, +row.min, +row.p500, +row.qty);
+          push(+row.id, t, row);
         }
       });
     } else {
@@ -129,17 +141,20 @@
         for (const row of parseCSV(txt)) {
           const t = Date.parse(row.date + 'T12:00:00+09:00') / 1000;
           if (t < from) continue;
-          push(+row.id, t, +row.min, +row.p500, +row.qty);
+          push(+row.id, t, row);
         }
       });
       // finish the line with the latest snapshot so "now" is visible on long ranges
       if (state.latest) {
-        for (const [id, v] of Object.entries(state.latest.items || {})) push(+id, state.latest.ts, v[0], v[1], v[2]);
+        for (const id of Object.keys(state.latest.items || {})) {
+          push(+id, state.latest.ts, { min: latestVal(id, 'min'), p500: latestVal(id, 'p500'),
+            qty: latestVal(id, 'qty'), mv: latestVal(id, 'mv'), sold: null });
+        }
       }
     }
     for (const e of s.values()) {
       const idx = e.t.map((_, i) => i).sort((a, b) => e.t[a] - e.t[b]);
-      for (const k of ['t', 'min', 'p500', 'qty']) e[k] = idx.map((i) => e[k][i]);
+      for (const k of ['t', ...SERIES_KEYS]) e[k] = idx.map((i) => e[k][i]);
     }
     state.series = s;
   }
@@ -359,16 +374,33 @@
     const lo = vals.length ? Math.min(...vals) : null;
     const hi = vals.length ? Math.max(...vals) : null;
     const avg = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
-    const cur = st.cur;
+    const L = (k) => latestVal(it.id, k);
+    // Estimated units bought per day (lower bound: listings posted and bought between two
+    // snapshots are never seen). Hourly rows hold per-snapshot counts, daily rows per-day sums.
+    let perDay = null;
+    if (s) {
+      let units = 0, secs = 0, days = 0;
+      for (let i = 0; i < s.t.length; i++) {
+        if (s.sold[i] == null) continue;
+        if (range.src === 'daily') { units += s.sold[i]; days += 1; }
+        else if (i > 0) { units += s.sold[i]; secs += s.t[i] - s.t[i - 1]; } // span this estimate covers
+      }
+      if (range.src === 'daily' && days) perDay = units / days;
+      else if (secs > 0) perDay = (units / secs) * DAY;
+    }
+    const tip = (t) => ` title="${t}"`;
     $('dlgStats').innerHTML = [
       ['현재 최저가', fmtG(st.now)],
-      ['500개 평균 단가', fmtG(cur?.[1])],
-      [`${range.label} 최저`, fmtG(lo)],
-      [`${range.label} 최고`, fmtG(hi)],
+      ['시장가', fmtG(L('mv')), '가장 싼 15~30% 물량의 평균 (최저가 한두 개에 흔들리지 않는 가격)'],
+      ['500개 / 1000개 평균', `${fmtG(L('p500'))} / ${fmtG(L('p1000'))}`, '싼 것부터 그 수량만큼 살 때의 평균 단가'],
+      [`${range.label} 최저 / 최고`, `${fmtG(lo)} / ${fmtG(hi)}`],
       [`${range.label} 평균`, fmtG(avg)],
       ['변동', chgHTML(st.chg)],
-      ['수량 / 매물', cur ? `${fmtN(cur[2])} / ${fmtN(cur[3])}` : '–'],
-    ].map(([k, v]) => `<div><small>${k}</small><b>${v}</b></div>`).join('');
+      ['수량 / 매물', `${fmtN(L('qty'))} / ${fmtN(L('n'))}`],
+      ['최저가 +5% 이내 수량', fmtN(L('w5')), '이 가격대에 쌓인 물량 (벽 두께)'],
+      ['하루 판매 추정', perDay == null ? '수집 중' : `${fmtN(perDay)}개 이상`,
+        '스냅샷 사이에 사라진 싼 매물로 추정한 하한값. 두 스냅샷 사이에 올라왔다 팔린 물량은 보이지 않습니다.'],
+    ].map(([k, v, t]) => `<div${t ? tip(t) : ''}><small>${k}${t ? ' ⓘ' : ''}</small><b>${v}</b></div>`).join('');
 
     $('dlgFoot').innerHTML = `<a href="https://www.wowhead.com/ko/item=${it.id}" target="_blank" rel="noopener">Wowhead에서 보기 ↗</a>
       <span>${range.src === 'daily' ? '90일 이상은 하루 평균값으로 표시됩니다.' : '드래그해서 확대, 더블클릭으로 원래대로.'}</span>`;
