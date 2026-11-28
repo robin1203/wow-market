@@ -3,6 +3,13 @@
 -- so these only matter until your own records pile up. Add more ores the same way:
 --   [oreItemID] = { ore = units actually used (after resourcefulness), out = { [itemID] = units }, source = "..." }
 
+-- Fixed prices (copper) used instead of the market when valuing what processing produces.
+-- For cheap by-products whose listing price isn't what you really get (slow to sell, high deposit
+-- lost on every expiry/relist). Change in-game with /wm 고정가 (that setting wins over this list).
+WowMarketPriceFix = {
+  [242789] = 20000, -- 어스름장막 돌 ◆ (품질 1): 항상 2골드로 계산
+}
+
 WowMarketYieldSeed = {
   -- 광채백은 광석 ◆ (품질 1): CraftSim 고급 제작 기록, 한밤 보석 추출 236회
   -- 광석 1,180개 사용 − 지략으로 돌려받은 211개 = 실제 969개

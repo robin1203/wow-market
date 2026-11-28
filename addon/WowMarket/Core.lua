@@ -256,14 +256,24 @@ local function combinedYield(oreID)
   return y
 end
 
+-- Fixed price for an output, if any: /wm 고정가 (WowMarketDB.priceFix, false = explicitly cleared)
+-- wins over the default list in Yields.lua (WowMarketPriceFix).
+local function fixedPrice(id)
+  local mine = db and db.priceFix and db.priceFix[id]
+  if mine == false then return nil end
+  if mine then return mine end
+  return WowMarketPriceFix and WowMarketPriceFix[id] or nil
+end
+
 -- sell value (after the 5% cut) of what one ore turns into, priced at the current lowest listing
+-- (or the fixed price for by-products like 어스름장막 돌)
 local function processValue(oreID)
   local y = combinedYield(oreID)
   if not y or y.ore < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
   local v, missing = 0, 0
   for gid, n in pairs(y.out) do
     local it = item(gid)
-    local p = liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
+    local p = fixedPrice(gid) or liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
     if p then v = v + (n / y.ore) * p else missing = missing + 1 end
   end
   return math.floor(v * (1 - AH_CUT) + 0.5), y.ore, missing
@@ -575,6 +585,7 @@ local function status()
   end
   say("/wm size 1|500|1000|5000  ·  /wm tip  ·  /wm panel  ·  /wm reset  ·  /wm <이름 또는 ID>")
   say("/wm 감정 (산출량 보기, 감정하면 자동 기록)  ·  /wm 감정 자동 (켜기/끄기)  ·  /wm 감정 초기화 <광석>")
+  say("/wm 고정가 (감정 가치 계산에 쓸 고정 가격 보기/설정)")
 end
 
 SLASH_WOWMARKET1 = "/wm"
@@ -604,6 +615,48 @@ SlashCmdList.WOWMARKET = function(msg)
     db.panelPos = nil
     if panel and panel:IsShown() then placePanel() end
     say("패널 위치를 초기화했습니다.")
+  elseif cmd == "고정가" or cmd == "fix" then
+    db.priceFix = db.priceFix or {}
+    local target, val = (arg or ""):match("^(.-)%s+(%S+)$")
+    if not target or target == "" then
+      -- list everything that currently has a fixed price
+      local ids = {}
+      for id in pairs(WowMarketPriceFix or {}) do ids[id] = true end
+      for id in pairs(db.priceFix) do ids[id] = true end
+      local any = false
+      for id in pairs(ids) do
+        local p = fixedPrice(id)
+        if p then
+          any = true
+          say(string.format("%s (%d): %s", itemName(id), id, fmtG(p)))
+        end
+      end
+      if not any then say("고정가가 없습니다.") end
+      say(grey("/wm 고정가 <ID 또는 이름> <골드>  ·  /wm 고정가 <ID 또는 이름> 해제"))
+      return
+    end
+    local ids = findItems(target)
+    if #ids == 0 then
+      local n = tonumber(target)
+      if n then ids = { n } end -- untracked item by ID is fine too
+    end
+    if #ids ~= 1 then
+      if #ids == 0 then say("'" .. target .. "' 품목을 찾지 못했습니다.") return end
+      local opts = {}
+      for _, id in ipairs(ids) do opts[#opts + 1] = string.format("%s %d", itemName(id), id) end
+      say("여러 품목이 맞습니다. ID로 지정하세요: " .. table.concat(opts, ", "))
+      return
+    end
+    local id = ids[1]
+    if val == "해제" or val == "off" then
+      db.priceFix[id] = false
+      say(itemName(id) .. " 고정가 해제 — 시세로 계산합니다.")
+    else
+      local g = tonumber((val:gsub("[gG]$", "")))
+      if not g or g < 0 then say("가격은 골드 숫자로 입력하세요 (예: 2 또는 1.5)") return end
+      db.priceFix[id] = math.floor(g * 10000 + 0.5)
+      say(string.format("%s 고정가 %s", itemName(id), fmtG(db.priceFix[id])))
+    end
   elseif cmd == "감정" or cmd == "prospect" then
     local sub, rest = (arg or ""):match("^(%S*)%s*(.-)$")
     db.yields = db.yields or {}
