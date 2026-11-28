@@ -126,11 +126,16 @@ local function captureCommodity(itemID)
     end
     return
   end
-  local lots, total = {}, 0
+  local lots, total, ownMin, ownQty = {}, 0, nil, 0
   for i = 1, n do
     local r = C_AuctionHouse.GetCommoditySearchResultInfo(itemID, i)
     if r and r.unitPrice and r.quantity then
-      local q = r.quantity - (r.numOwnerItems or 0) -- you can't buy your own
+      local mine = r.numOwnerItems or 0
+      if mine > 0 then
+        ownQty = ownQty + mine
+        if not ownMin or r.unitPrice < ownMin then ownMin = r.unitPrice end
+      end
+      local q = r.quantity - mine -- you can't buy your own
       if q > 0 then
         lots[#lots + 1] = { r.unitPrice, q }
         total = total + q
@@ -138,7 +143,10 @@ local function captureCommodity(itemID)
     end
   end
   table.sort(lots, function(a, b) return a[1] < b[1] end)
-  live[itemID] = { at = time(), lots = lots, total = total, full = C_AuctionHouse.HasFullCommoditySearchResults(itemID) }
+  live[itemID] = {
+    at = time(), lots = lots, total = total, full = C_AuctionHouse.HasFullCommoditySearchResults(itemID),
+    ownMin = ownMin, ownQty = ownQty,
+  }
 end
 
 -- average unit price for buying `qty` units from the live listings (nil if not enough loaded)

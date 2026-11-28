@@ -19,7 +19,8 @@ local ROW_H = 22
 local SCAN_TIMEOUT = 6     -- seconds to wait for one search before moving on
 local RESCAN_AFTER = 600   -- a tab re-open rescans if the last scan is older than this
 local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price) or 0, reverseSort = false } }
-local MDEFAULTS = { net = 10, days = 3, process = true }
+local MDEFAULTS = { net = 10, days = 3, process = true, duration = 2 }
+local UNKNOWN_SALES_SHARE = 0.10 -- buy cap when daily sales are unknown: 10% of what is listed
 
 local M = {}
 ns.market = M
@@ -55,7 +56,11 @@ local function analyze(id)
     return r
   end
   local net = cfg.net / 100
-  local sellRef = it.b.min[3]
+  -- what you can realistically sell at: the usual lowest price, pulled down by a falling trend
+  -- (for TSM provisional data trend = market / 60-day historical, so this becomes the current market)
+  local trend = it.t and math.min(1, it.t) or 1
+  local sellRef = math.floor(it.b.min[3] * trend + 0.5)
+  r.trend = it.t
   local unitValue = sellRef * (1 - ns.AH_CUT)
   local pv = cfg.process and ns.processValue(id) or nil
   if pv and pv > unitValue then
@@ -74,7 +79,14 @@ local function analyze(id)
   end
 
   local perDay = ns.tsmValue("DBRegionSoldPerDay", id) or it.sd
-  local cap = perDay and perDay > 0 and math.max(1, math.floor(perDay * cfg.days)) or nil
+  local cap
+  if perDay and perDay > 0 then
+    cap = math.max(1, math.floor(perDay * cfg.days))
+  else
+    -- no idea how fast it sells: don't buy more than a tenth of what is listed
+    cap = math.max(1, math.floor((L.total or 0) * UNKNOWN_SALES_SHARE))
+    r.unknownSales = true
+  end
   local q, cost, below = 0, 0, 0
   for _, lot in ipairs(L.lots) do
     if lot[1] > maxBuy then break end
@@ -350,15 +362,20 @@ local STATE_TEXT = {
   nobase = grey("기준 없음"),
 }
 
+local function nameText(r)
+  local s = r.name .. (r.rank and (" " .. (r.rank == 2 and color("f0c24b", "◆◆") or color("9fb3c8", "◆"))) or "")
+  if r.prov then s = s .. " " .. color("b28cff", "T") end
+  return s
+end
+
 local function rowValues(r)
   local v = { state = STATE_TEXT[r.state] or "" }
-  v.name = r.name .. (r.rank and (" " .. (r.rank == 2 and color("f0c24b", "◆◆") or color("9fb3c8", "◆"))) or "")
-  if r.prov then v.name = v.name .. " " .. color("b28cff", "T") end
+  v.name = nameText(r)
   if r.viaProcess then v.name = v.name .. " " .. color("d9824b", "감정") end
   v.maxBuy = fmtG(r.maxBuy)
   v.sellRef = fmtG(r.sellRef)
   if r.state == "buy" then
-    v.qty = BreakUpLargeNumbers(r.qty) .. (r.capped and grey("*") or "")
+    v.qty = BreakUpLargeNumbers(r.qty) .. (r.unknownSales and color("e0b54a", "?") or (r.capped and grey("*") or ""))
     v.avg = fmtG(r.avg)
     v.profit = color("19c37d", "+" .. fmtG(r.profit))
     v.roi = color("19c37d", string.format("%.0f%%", r.roi * 100))
@@ -371,8 +388,8 @@ local function rowValues(r)
   return v
 end
 
-local function buildRow(i)
-  local row = CreateFrame("Button", nil, frame.list)
+local function buildRow(parent, i, cols, onSelect)
+  local row = CreateFrame("Button", nil, parent)
   row:SetHeight(ROW_H)
   row:SetPoint("TOPLEFT", 0, -(i - 1) * ROW_H)
   row:SetPoint("RIGHT", 0, 0)
@@ -388,7 +405,7 @@ local function buildRow(i)
   row.icon:SetSize(ROW_H - 4, ROW_H - 4)
   row.icon:SetPoint("LEFT", 8, 0)
   row.cells = {}
-  for _, c in ipairs(COLS) do
+  for _, c in ipairs(cols) do
     local fs = row:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
     fs:SetPoint("LEFT", c.x, 0)
     fs:SetWidth(c.w)
@@ -396,7 +413,7 @@ local function buildRow(i)
     fs:SetWordWrap(false)
     row.cells[c.key] = fs
   end
-  row:SetScript("OnClick", function(self) M.Select(self.id) end)
+  row:SetScript("OnClick", function(self) onSelect(self.id) end)
   row:SetScript("OnEnter", function(self)
     if not self.id then return end
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -468,7 +485,14 @@ function M.UpdateBuyBox()
       fb.button:Disable()
     end
     local notes = {}
-    if r.capped then notes[#notes + 1] = string.format("하루 판매 %s개 × %d일로 제한", BreakUpLargeNumbers(math.floor(r.perDay or 0)), mdb().days) end
+    if r.unknownSales then
+      notes[#notes + 1] = color("e0b54a", "판매량 정보 없음 — 올라온 물량의 10%까지만")
+    elseif r.capped then
+      notes[#notes + 1] = string.format("하루 판매 %s개 × %d일로 제한", BreakUpLargeNumbers(math.floor(r.perDay or 0)), mdb().days)
+    end
+    if r.trend and r.trend < 1 then
+      notes[#notes + 1] = string.format("하락 추세 %+.0f%% 반영", (r.trend - 1) * 100)
+    end
     if r.more then notes[#notes + 1] = "상한 안쪽 매물이 더 있을 수 있음" end
     if r.viaProcess then notes[#notes + 1] = "감정 가치 기준" end
     notes[#notes + 1] = "조회 " .. ns.ago(r.scannedAt)
@@ -483,8 +507,7 @@ function M.UpdateBuyBox()
   fb.detail:SetText(table.concat(lines, "\n"))
 end
 
-function M.Refresh()
-  if not frame or not frame:IsShown() then return end
+function M.RefreshBuy()
   local maxOffset = math.max(0, #order - ROWS)
   if offset > maxOffset then offset = maxOffset end
   local buyCount, buyProfit = 0, 0
@@ -516,6 +539,317 @@ function M.Refresh()
   M.UpdateBuyBox()
 end
 
+-- ------------------------------------------------------------------ sell view
+-- Every tracked item in your bags: current lowest price, how much sits near it (the wall), a
+-- suggested listing price and a floor you probably shouldn't go below. [올리기] posts it.
+--   suggested = just under the current lowest (whole silver), or your own price if you already
+--               hold the lowest listing; never below the floor
+--   floor     = max(your break-even from TSM AvgBuy / 0.95, the usual cheap end = 14-day p25)
+--               — in a clear downtrend only the break-even (waiting may not bring it back)
+local SCOLS = {
+  { key = "name", title = "품목", x = 34, w = 190, justify = "LEFT" },
+  { key = "count", title = "보유", x = 228, w = 62, justify = "RIGHT" },
+  { key = "min", title = "지금 최저가", x = 294, w = 80, justify = "RIGHT" },
+  { key = "wall", title = "+5% 안 물량", x = 378, w = 76, justify = "RIGHT" },
+  { key = "suggest", title = "추천가", x = 458, w = 74, justify = "RIGHT" },
+  { key = "floor", title = "하한", x = 536, w = 70, justify = "RIGHT" },
+  { key = "myBuy", title = "내 매입가", x = 610, w = 72, justify = "RIGHT" },
+  { key = "state", title = "판단", x = 690, w = 60, justify = "LEFT" },
+}
+local DURATION_TEXT = { [1] = "12시간", [2] = "24시간", [3] = "48시간" }
+local SSTATE_RANK = { good = 0, sell = 1, hold = 2, unscanned = 3, nobase = 4 }
+local SSTATE_TEXT = {
+  good = color("ff8a5b", "판매 적기"),
+  sell = color("e0b54a", "판매 가능"),
+  hold = color("e5604f", "보류"),
+  unscanned = grey("조회 전"),
+  nobase = grey("기준 없음"),
+}
+local mode = "buy"
+local srows = {}
+local sellList = {}
+local sellSel
+local soffset = 0
+local posting
+
+local function parseGold(text)
+  if not text then return nil end
+  local v = tonumber((text:gsub("[,%sgG]", "")))
+  if not v or v <= 0 then return nil end
+  return math.floor(v * 100 + 1e-6) * 100 -- commodities are priced in whole silver
+end
+local function goldText(c) return string.format("%.2f", c / 10000) end
+
+local function bagItems()
+  local found = {}
+  local tracked = (WowMarketData or {}).items or {}
+  for bag = 0, (NUM_TOTAL_EQUIPPED_BAG_SLOTS or 5) do
+    for slot = 1, (C_Container.GetContainerNumSlots(bag) or 0) do
+      local info = C_Container.GetContainerItemInfo(bag, slot)
+      if info and info.itemID and tracked[info.itemID] then
+        local f = found[info.itemID]
+        if not f then
+          f = { count = 0, bag = bag, slot = slot }
+          found[info.itemID] = f
+        end
+        f.count = f.count + (info.stackCount or 0)
+      end
+    end
+  end
+  return found
+end
+
+local function sellAnalyze(id, b)
+  local it, prov = ns.resolveItem(id)
+  local s = {
+    id = id, bag = b.bag, slot = b.slot, count = b.count, prov = prov,
+    name = (it and it.n) or C_Item.GetItemNameByID(id) or ("item " .. id), rank = it and it.r,
+  }
+  s.myBuy = ns.tsmValue("AvgBuy", id)
+  s.breakeven = s.myBuy and math.ceil(s.myBuy / (1 - ns.AH_CUT)) or nil
+  if not it or not it.b or not it.b.min then
+    s.state = "nobase"
+    return s
+  end
+  local band = it.b.min
+  local trend = it.t and math.min(1, it.t) or 1
+  s.trend = it.t
+  s.usual = math.floor(band[3] * trend + 0.5)
+  s.sellLine = band[4]
+  if it.t and it.t < 0.93 then
+    s.falling = true
+    s.floor = s.breakeven or 0
+  else
+    s.floor = math.max(s.breakeven or 0, math.floor(band[2] * trend + 0.5))
+  end
+  local L = ns.live[id]
+  if not L or time() - L.at > ns.LIVE_TTL then
+    s.state = "unscanned"
+    return s
+  end
+  s.scannedAt = L.at
+  s.min = L.lots[1] and L.lots[1][1] or nil
+  s.wall = 0
+  if s.min then
+    for _, lot in ipairs(L.lots) do
+      if lot[1] > s.min * 1.05 then break end
+      s.wall = s.wall + lot[2]
+    end
+  end
+  local target = s.min and math.max(100, math.floor((s.min - 1) / 100) * 100) or s.usual
+  if L.ownMin and (not s.min or L.ownMin <= s.min) then
+    target = L.ownMin
+    s.alreadyLowest = true
+  end
+  if target < s.floor then
+    s.state, s.suggest = "hold", s.floor
+  elseif s.min and s.min >= s.sellLine then
+    s.state, s.suggest = "good", target
+  else
+    s.state, s.suggest = "sell", target
+  end
+  s.value = s.count * s.suggest
+  return s
+end
+
+local function selectedSell()
+  for _, s in ipairs(sellList) do if s.id == sellSel then return s end end
+  return nil
+end
+
+function M.RebuildSell()
+  wipe(sellList)
+  for id, b in pairs(bagItems()) do sellList[#sellList + 1] = sellAnalyze(id, b) end
+  table.sort(sellList, function(a, b)
+    if a.state ~= b.state then return SSTATE_RANK[a.state] < SSTATE_RANK[b.state] end
+    return (a.value or 0) > (b.value or 0)
+  end)
+end
+
+local function sellRowValues(s)
+  return {
+    name = nameText(s),
+    state = SSTATE_TEXT[s.state] or "",
+    count = BreakUpLargeNumbers(s.count),
+    min = s.min and fmtG(s.min) or (s.state == "unscanned" and grey("–") or grey("없음")),
+    wall = s.wall and BreakUpLargeNumbers(s.wall) or "",
+    suggest = s.suggest and (s.alreadyLowest and color("19c37d", fmtG(s.suggest)) or fmtG(s.suggest)) or "",
+    floor = (s.floor and s.floor > 0) and fmtG(s.floor) or grey("–"),
+    myBuy = s.myBuy and color("b28cff", fmtG(s.myBuy)) or grey("–"),
+  }
+end
+
+local function setSellStatus(text)
+  if frame then frame.sellStatus:SetText(text or "") end
+end
+
+function M.SelectSell(id)
+  sellSel = id
+  local s = selectedSell()
+  if s and frame then
+    frame.priceBox:SetText(s.suggest and goldText(s.suggest) or "")
+    frame.sqtyBox:SetText(tostring(s.count))
+    s.belowOk = nil
+    setSellStatus("")
+  end
+  M.Refresh()
+end
+
+function M.UpdateSellBox()
+  local sb = frame.sell
+  local s = selectedSell()
+  sb.duration:SetText(DURATION_TEXT[mdb().duration] or "24시간")
+  if not s then
+    sb.title:SetText(grey("가방의 품목을 고르세요"))
+    sb.detail:SetText("")
+    sb.button:Disable()
+    return
+  end
+  sb.title:SetText(s.name .. (s.rank and (" " .. ns.rankText(s.rank)) or "") .. (s.prov and ("  " .. color("b28cff", "TSM 임시 기준")) or ""))
+  local lines = {}
+  if s.state == "unscanned" or s.state == "nobase" then
+    lines[1] = grey(s.state == "unscanned" and "아직 조회 전입니다. [다시 조회]를 누르세요." or "판매 기준이 없습니다 (기록·TSM 데이터 없음).")
+    sb.button:SetEnabled(s.state == "nobase" and not posting)
+  else
+    lines[#lines + 1] = string.format("지금 최저가 %s · 그 +5%% 안 물량 %s개%s", s.min and fmtG(s.min) or "없음",
+      BreakUpLargeNumbers(s.wall or 0), s.alreadyLowest and color("19c37d", " · 내 매물이 이미 최저가") or "")
+    lines[#lines + 1] = grey(string.format("평소가 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
+      (s.floor and s.floor > 0) and fmtG(s.floor) or "–"))
+    sb.button:SetEnabled(not posting)
+  end
+  local price = parseGold(frame.priceBox:GetText())
+  local qty = tonumber(frame.sqtyBox:GetText())
+  if price and qty and qty > 0 then
+    local net = qty * price * (1 - ns.AH_CUT)
+    local l = "팔리면 " .. money(net) .. grey(" (수수료 5% 제외)")
+    if s.myBuy then
+      local p = net - qty * s.myBuy
+      l = l .. "  내 매입가 대비 " .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p)))
+    end
+    lines[#lines + 1] = l
+    local dep = C_AuctionHouse.CalculateCommodityDeposit(s.id, mdb().duration, qty)
+    lines[#lines + 1] = grey("보증금 " .. money(dep or 0) .. " (팔리면 돌려받고 취소·만료되면 잃음)")
+    if s.floor and price < s.floor then
+      lines[#lines + 1] = color("e5604f", "하한보다 낮은 가격" .. ((s.breakeven and price < s.breakeven) and " — 손해 매도입니다" or ""))
+    end
+  else
+    sb.button:Disable()
+  end
+  if s.falling then lines[#lines + 1] = color("e5604f", "하락 추세: 기다려도 회복이 어려울 수 있습니다") end
+  sb.detail:SetText(table.concat(lines, "\n"))
+end
+
+function M.RefreshSell()
+  M.RebuildSell()
+  local maxOffset = math.max(0, #sellList - ROWS)
+  if soffset > maxOffset then soffset = maxOffset end
+  local total = 0
+  for _, s in ipairs(sellList) do total = total + (s.value or 0) end
+  for i = 1, ROWS do
+    local row = srows[i]
+    local s = sellList[i + soffset]
+    row.id = s and s.id
+    if s then
+      local v = sellRowValues(s)
+      for key, fs in pairs(row.cells) do fs:SetText(v[key] or "") end
+      row.icon:SetTexture(C_Item.GetItemIconByID(s.id))
+      row.sel:SetShown(s.id == sellSel)
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  frame.summary:SetText(string.format("가방의 추적 품목 %d개 · 추천가 기준 %s %s", #sellList, money(total),
+    grey(scanning() and string.format("  조회 중 %d / %d", scanDone, math.max(scanTotal, scanDone)) or "")))
+  frame.scanBtn:SetText(scanning() and "조회 중…" or "다시 조회")
+  frame.scanBtn:SetEnabled(not scanning())
+  frame.sellEmpty:SetShown(#sellList == 0)
+  M.UpdateSellBox()
+end
+
+function M.Refresh()
+  if not frame or not frame:IsShown() then return end
+  if mode == "sell" then M.RefreshSell() else M.RefreshBuy() end
+end
+
+local function scanBagItems()
+  M.RebuildSell()
+  local ids = {}
+  for _, s in ipairs(sellList) do
+    if s.state ~= "nobase" then ids[#ids + 1] = s.id end
+  end
+  if #ids > 0 then
+    scanTotal, scanDone = #ids + #queue + (current and 1 or 0), 0
+    M.Scan(ids, true)
+  end
+end
+
+-- called from the [올리기] button's OnClick (posting also needs a real click)
+function M.Post()
+  local s = selectedSell()
+  if not s or posting then return end
+  local price = parseGold(frame.priceBox:GetText())
+  local qty = tonumber(frame.sqtyBox:GetText())
+  if not price or not qty or qty < 1 then return end
+  if s.floor and price < s.floor and not s.belowOk then
+    s.belowOk = true
+    setSellStatus(color("e5604f", "하한보다 낮습니다. 그래도 올리려면 한 번 더 누르세요."))
+    return
+  end
+  local loc = ItemLocation:CreateFromBagAndSlot(s.bag, s.slot)
+  if not loc or not C_Item.DoesItemExist(loc) or C_Item.GetItemID(loc) ~= s.id then
+    setSellStatus(color("e5604f", "가방이 바뀌었습니다. 다시 눌러주세요."))
+    M.Refresh()
+    return
+  end
+  local maxPost = C_AuctionHouse.GetAvailablePostCount(loc) or qty
+  if qty > maxPost then qty = maxPost end
+  local duration = mdb().duration
+  local token = {}
+  posting = { id = s.id, qty = qty, price = price, name = s.name, token = token }
+  -- returns true when the game wants its own confirmation first; hand it the post like Blizzard's UI
+  local needsConfirm = C_AuctionHouse.PostCommodity(loc, duration, qty, price)
+  if needsConfirm then
+    local sf = AuctionHouseFrame and AuctionHouseFrame.CommoditiesSellFrame
+    if sf and sf.CachePendingPost then pcall(sf.CachePendingPost, sf, loc, duration, qty, price) end
+  end
+  setSellStatus(grey("올리는 중…"))
+  C_Timer.After(8, function()
+    if posting and posting.token == token then -- no confirmation event: let the user try again
+      posting = nil
+      setSellStatus(grey("응답이 없습니다. 경매장 오류 메시지를 확인하세요."))
+      M.Refresh()
+    end
+  end)
+  M.Refresh()
+end
+
+local sellEvents = CreateFrame("Frame")
+sellEvents:RegisterEvent("AUCTION_HOUSE_AUCTION_CREATED")
+sellEvents:RegisterEvent("BAG_UPDATE_DELAYED")
+sellEvents:SetScript("OnEvent", function(_, event)
+  if event == "AUCTION_HOUSE_AUCTION_CREATED" and posting then
+    ns.say(string.format("등록: %s %s개 × %s", posting.name, BreakUpLargeNumbers(posting.qty), money(posting.price)))
+    local id = posting.id
+    posting = nil
+    setSellStatus(color("19c37d", "등록했습니다."))
+    M.Scan({ id }, true)
+    M.Refresh()
+  elseif event == "BAG_UPDATE_DELAYED" and mode == "sell" and frame and frame:IsShown() then
+    M.Refresh()
+  end
+end)
+
+function M.SetMode(m)
+  mode = m
+  frame.buyView:SetShown(m == "buy")
+  frame.sellView:SetShown(m == "sell")
+  frame.modeBuy:SetEnabled(m ~= "buy")
+  frame.modeSell:SetEnabled(m ~= "sell")
+  if m == "sell" then scanBagItems() end
+  M.Refresh()
+end
+
 local function numberBox(parent, width, value, onChange)
   local box = CreateFrame("EditBox", nil, parent, "InputBoxTemplate")
   box:SetSize(width, 20)
@@ -529,6 +863,46 @@ local function numberBox(parent, width, value, onChange)
   return box
 end
 
+-- header row + list of ROWS rows inside `parent`; returns the list frame
+local function buildTable(parent, cols, rowStore, onSelect, onWheel)
+  local header = CreateFrame("Frame", nil, parent)
+  header:SetPoint("TOPLEFT", 0, -30)
+  header:SetPoint("RIGHT", 0, 0)
+  header:SetHeight(18)
+  for _, c in ipairs(cols) do
+    local fs = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+    fs:SetPoint("LEFT", c.x, 0)
+    fs:SetWidth(c.w)
+    fs:SetJustifyH(c.justify)
+    fs:SetText(c.title)
+  end
+  local list = CreateFrame("Frame", nil, parent)
+  list:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
+  list:SetPoint("RIGHT", 0, 0)
+  list:SetHeight(ROWS * ROW_H)
+  list:EnableMouseWheel(true)
+  list:SetScript("OnMouseWheel", function(_, delta) onWheel(delta) M.Refresh() end)
+  for i = 1, ROWS do rowStore[i] = buildRow(list, i, cols, onSelect) end
+  return list
+end
+
+local function boxFrame(parent, anchor)
+  local b = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+  b:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -6)
+  b:SetPoint("BOTTOMRIGHT", 0, 0)
+  b:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
+  b:SetBackdropColor(0, 0, 0, 0.35)
+  b:SetBackdropBorderColor(0.25, 0.25, 0.25, 1)
+  b.title = b:CreateFontString(nil, "OVERLAY", "GameFontNormal")
+  b.title:SetPoint("TOPLEFT", 10, -8)
+  b.detail = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  b.detail:SetPoint("TOPLEFT", b.title, "BOTTOMLEFT", 0, -6)
+  b.detail:SetPoint("RIGHT", b, "RIGHT", -250, 0)
+  b.detail:SetJustifyH("LEFT")
+  b.detail:SetSpacing(3)
+  return b
+end
+
 local function buildFrame()
   frame = CreateFrame("Frame", "WowMarketTab", AuctionHouseFrame)
   frame:SetPoint("TOPLEFT", AuctionHouseFrame, "TOPLEFT", 8, -64)
@@ -536,81 +910,63 @@ local function buildFrame()
   frame:Hide()
 
   local cfg = mdb()
-  -- top bar
+  -- shared top bar: 사기 / 팔기, 다시 조회, summary
+  frame.modeBuy = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+  frame.modeBuy:SetSize(56, 22)
+  frame.modeBuy:SetPoint("TOPLEFT", 4, -2)
+  frame.modeBuy:SetText("사기")
+  frame.modeBuy:SetScript("OnClick", function() M.SetMode("buy") end)
+  frame.modeSell = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+  frame.modeSell:SetSize(56, 22)
+  frame.modeSell:SetPoint("LEFT", frame.modeBuy, "RIGHT", 2, 0)
+  frame.modeSell:SetText("팔기")
+  frame.modeSell:SetScript("OnClick", function() M.SetMode("sell") end)
+
   frame.scanBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-  frame.scanBtn:SetSize(96, 22)
-  frame.scanBtn:SetPoint("TOPLEFT", 4, -2)
+  frame.scanBtn:SetSize(86, 22)
+  frame.scanBtn:SetPoint("LEFT", frame.modeSell, "RIGHT", 10, 0)
   frame.scanBtn:SetText("다시 조회")
-  frame.scanBtn:SetScript("OnClick", function() M.ScanAll() M.Refresh() end)
-
-  local l1 = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  l1:SetPoint("LEFT", frame.scanBtn, "RIGHT", 14, 0)
-  l1:SetText("목표 순익 %")
-  frame.netBox = numberBox(frame, 32, cfg.net, function(v)
-    if v and v >= 0 and v <= 200 then mdb().net = v reanalyzeAll() M.Refresh() end
+  frame.scanBtn:SetScript("OnClick", function()
+    if mode == "sell" then scanBagItems() else M.ScanAll() end
+    M.Refresh()
   end)
-  frame.netBox:SetPoint("LEFT", l1, "RIGHT", 8, 0)
-
-  local l2 = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  l2:SetPoint("LEFT", frame.netBox, "RIGHT", 14, 0)
-  l2:SetText("재고 일수")
-  frame.daysBox = numberBox(frame, 28, cfg.days, function(v)
-    if v and v >= 1 and v <= 60 then mdb().days = v reanalyzeAll() M.Refresh() end
-  end)
-  frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 8, 0)
-
-  local pc = CreateFrame("CheckButton", nil, frame, "UICheckButtonTemplate")
-  pc:SetSize(22, 22)
-  pc:SetPoint("LEFT", frame.daysBox, "RIGHT", 12, 0)
-  pc:SetChecked(cfg.process)
-  pc:SetScript("OnClick", function(self) mdb().process = self:GetChecked() and true or false reanalyzeAll() M.Refresh() end)
-  local l3 = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  l3:SetPoint("LEFT", pc, "RIGHT", 2, 0)
-  l3:SetText("감정 가치 포함")
 
   frame.summary = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   frame.summary:SetPoint("TOPRIGHT", -6, -7)
   frame.summary:SetJustifyH("RIGHT")
 
-  -- header
-  local header = CreateFrame("Frame", nil, frame)
-  header:SetPoint("TOPLEFT", 0, -30)
-  header:SetPoint("RIGHT", 0, 0)
-  header:SetHeight(18)
-  for _, c in ipairs(COLS) do
-    local fs = header:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
-    fs:SetPoint("LEFT", c.x, 0)
-    fs:SetWidth(c.w)
-    fs:SetJustifyH(c.justify)
-    fs:SetText(c.title)
-  end
+  -- ---------------- buy view
+  local bv = CreateFrame("Frame", nil, frame)
+  bv:SetAllPoints()
+  frame.buyView = bv
 
-  -- list
-  frame.list = CreateFrame("Frame", nil, frame)
-  frame.list:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
-  frame.list:SetPoint("RIGHT", 0, 0)
-  frame.list:SetHeight(ROWS * ROW_H)
-  frame.list:EnableMouseWheel(true)
-  frame.list:SetScript("OnMouseWheel", function(_, delta)
-    offset = math.max(0, offset - delta * 3)
-    M.Refresh()
+  local l1 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l1:SetPoint("LEFT", frame.scanBtn, "RIGHT", 12, 0)
+  l1:SetText("목표 순익 %")
+  frame.netBox = numberBox(bv, 32, cfg.net, function(v)
+    if v and v >= 0 and v <= 200 then mdb().net = v reanalyzeAll() M.Refresh() end
   end)
-  for i = 1, ROWS do rows[i] = buildRow(i) end
+  frame.netBox:SetPoint("LEFT", l1, "RIGHT", 8, 0)
+  local l2 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l2:SetPoint("LEFT", frame.netBox, "RIGHT", 12, 0)
+  l2:SetText("재고 일수")
+  frame.daysBox = numberBox(bv, 28, cfg.days, function(v)
+    if v and v >= 1 and v <= 60 then mdb().days = v reanalyzeAll() M.Refresh() end
+  end)
+  frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 8, 0)
+  local pc = CreateFrame("CheckButton", nil, bv, "UICheckButtonTemplate")
+  pc:SetSize(22, 22)
+  pc:SetPoint("LEFT", frame.daysBox, "RIGHT", 10, 0)
+  pc:SetChecked(cfg.process)
+  pc:SetScript("OnClick", function(self) mdb().process = self:GetChecked() and true or false reanalyzeAll() M.Refresh() end)
+  local l3 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l3:SetPoint("LEFT", pc, "RIGHT", 2, 0)
+  l3:SetText("감정 포함")
 
-  -- buy box
-  local fb = CreateFrame("Frame", nil, frame, "BackdropTemplate")
-  fb:SetPoint("TOPLEFT", frame.list, "BOTTOMLEFT", 0, -6)
-  fb:SetPoint("BOTTOMRIGHT", 0, 0)
-  fb:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
-  fb:SetBackdropColor(0, 0, 0, 0.35)
-  fb:SetBackdropBorderColor(0.25, 0.25, 0.25, 1)
-  fb.title = fb:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-  fb.title:SetPoint("TOPLEFT", 10, -8)
-  fb.detail = fb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  fb.detail:SetPoint("TOPLEFT", fb.title, "BOTTOMLEFT", 0, -6)
-  fb.detail:SetPoint("RIGHT", fb, "RIGHT", -230, 0)
-  fb.detail:SetJustifyH("LEFT")
-  fb.detail:SetSpacing(3)
+  frame.list = buildTable(bv, COLS, rows, function(id) M.Select(id) end,
+    function(delta) offset = math.max(0, offset - delta * 3) end)
+
+  local fb = boxFrame(bv, frame.list)
   local ql = fb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   ql:SetPoint("TOPRIGHT", -150, -10)
   ql:SetText("수량")
@@ -625,11 +981,69 @@ local function buildFrame()
   frame.status:SetPoint("TOPRIGHT", fb.button, "BOTTOMRIGHT", 0, -6)
   frame.buy = fb
 
+  -- ---------------- sell view
+  local sv = CreateFrame("Frame", nil, frame)
+  sv:SetAllPoints()
+  sv:Hide()
+  frame.sellView = sv
+
+  local sl = buildTable(sv, SCOLS, srows, function(id) M.SelectSell(id) end,
+    function(delta) soffset = math.max(0, soffset - delta * 3) end)
+  frame.sellEmpty = sv:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  frame.sellEmpty:SetPoint("TOP", sl, "TOP", 0, -40)
+  frame.sellEmpty:SetText("가방에 추적 품목이 없습니다")
+
+  local sb = boxFrame(sv, sl)
+  local pl = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  pl:SetPoint("TOPRIGHT", -170, -10)
+  pl:SetText("개당 (골드)")
+  frame.priceBox = CreateFrame("EditBox", nil, sb, "InputBoxTemplate")
+  frame.priceBox:SetSize(80, 20)
+  frame.priceBox:SetPoint("LEFT", pl, "RIGHT", 8, 0)
+  frame.priceBox:SetAutoFocus(false)
+  frame.priceBox:SetMaxLetters(12)
+  frame.priceBox:SetScript("OnEnterPressed", function(self) self:ClearFocus() end)
+  frame.priceBox:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+  frame.priceBox:SetScript("OnTextChanged", function(_, user)
+    if user then
+      local s = selectedSell()
+      if s then s.belowOk = nil end
+      M.UpdateSellBox()
+    end
+  end)
+  local sq = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  sq:SetPoint("TOPRIGHT", pl, "BOTTOMRIGHT", 0, -12)
+  sq:SetText("수량")
+  frame.sqtyBox = numberBox(sb, 80, "", function() M.UpdateSellBox() end)
+  frame.sqtyBox:SetPoint("LEFT", sq, "RIGHT", 8, 0)
+  sb.duration = CreateFrame("Button", nil, sb, "UIPanelButtonTemplate")
+  sb.duration:SetSize(70, 22)
+  sb.duration:SetPoint("TOPRIGHT", -10, -6)
+  sb.duration:SetScript("OnClick", function()
+    local d = mdb().duration % 3 + 1
+    mdb().duration = d
+    M.UpdateSellBox()
+  end)
+  sb.button = CreateFrame("Button", nil, sb, "UIPanelButtonTemplate")
+  sb.button:SetSize(130, 26)
+  sb.button:SetPoint("TOPRIGHT", -10, -62)
+  sb.button:SetText("올리기")
+  sb.button:SetScript("OnClick", function() M.Post() end)
+  frame.sellStatus = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  frame.sellStatus:SetPoint("TOPRIGHT", sb.button, "BOTTOMRIGHT", 0, -6)
+  frame.sellStatus:SetJustifyH("RIGHT")
+  frame.sell = sb
+
+  frame.modeBuy:SetEnabled(false)
   frame:SetScript("OnShow", function()
     ns.suppressPanel = true
     if WowMarketPanel then WowMarketPanel:Hide() end
     reanalyzeAll()
-    if not scanning() and time() - lastScanAt > RESCAN_AFTER then M.ScanAll() end
+    if mode == "sell" then
+      scanBagItems()
+    elseif not scanning() and time() - lastScanAt > RESCAN_AFTER then
+      M.ScanAll()
+    end
     M.Refresh()
   end)
   frame:SetScript("OnHide", function()
