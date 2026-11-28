@@ -29,6 +29,7 @@ local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much t
 -- almost surely not a buy). Only when the collected data is fresh; picking a skipped item scans it.
 local SKIP_ABOVE = 1.20
 local SKIP_DATA_AGE = 3 * 3600
+local SELL_TIERS = 5 -- price buttons in the sell box (click = use that price)
 
 local M = {}
 ns.market = M
@@ -820,6 +821,20 @@ local function sellAnalyze(id, b)
       s.wall = s.wall + lot[2]
     end
   end
+  -- price tiers for the clickable strip: others' units and yours at each of the lowest prices
+  local byPrice, prices = {}, {}
+  local function tier(p)
+    if not byPrice[p] then
+      byPrice[p] = { price = p, others = 0, mine = 0 }
+      prices[#prices + 1] = p
+    end
+    return byPrice[p]
+  end
+  for _, lot in ipairs(L.lots) do local t = tier(lot[1]) t.others = t.others + lot[2] end
+  for p, q in pairs(L.own or {}) do local t = tier(p) t.mine = t.mine + q end
+  table.sort(prices)
+  s.tiers = {}
+  for i = 1, math.min(#prices, SELL_TIERS) do s.tiers[i] = byPrice[prices[i]] end
   -- Same-price commodity listings sell last-in-first-out, so matching the lowest price already puts
   -- you first in line; undercutting only lowers the price for everyone.
   local target = s.min or s.usual
@@ -897,10 +912,40 @@ function M.SelectSell(id)
   M.Refresh()
 end
 
+local function updateTiers(sb, s)
+  local tiers = s and s.tiers or {}
+  local cur = parseGold(frame.priceBox:GetText())
+  for i, b in ipairs(sb.tiers) do
+    local t = tiers[i]
+    if t then
+      b.price, b.tier = t.price, t
+      local qty
+      if t.mine > 0 and t.others > 0 then
+        qty = BreakUpLargeNumbers(t.others) .. color("19c37d", "+내" .. BreakUpLargeNumbers(t.mine))
+      elseif t.mine > 0 then
+        qty = color("19c37d", "내 " .. BreakUpLargeNumbers(t.mine))
+      else
+        qty = BreakUpLargeNumbers(t.others)
+      end
+      b.text:SetText(fmtG(t.price) .. "\n" .. qty)
+      if cur == t.price then
+        b:SetBackdropBorderColor(0.85, 0.51, 0.29, 1) -- the price currently in the box
+      else
+        b:SetBackdropBorderColor(0.3, 0.3, 0.3, 1)
+      end
+      b:Show()
+    else
+      b.price, b.tier = nil, nil
+      b:Hide()
+    end
+  end
+end
+
 function M.UpdateSellBox()
   local sb = frame.sell
   local s = selectedSell()
   sb.duration:SetText(DURATION_TEXT[mdb().duration] or "24시간")
+  updateTiers(sb, s)
   if not s then
     sb.title:SetText(grey("가방의 품목을 고르세요"))
     sb.detail:SetText("")
@@ -916,10 +961,10 @@ function M.UpdateSellBox()
     lines[1] = grey(s.state == "unscanned" and "아직 조회 전입니다. [다시 조회]를 누르세요." or "판매 기준이 없습니다 (기록·TSM 데이터 없음).")
     sb.button:SetEnabled(s.state == "nobase" and not posting)
   else
-    lines[#lines + 1] = string.format("지금 최저가 %s · 그 +5%% 안 물량 %s개%s", s.min and fmtG(s.min) or "없음",
-      BreakUpLargeNumbers(s.wall or 0), s.alreadyLowest and color("19c37d", " · 내 매물이 이미 최저가") or "")
+    if not s.tiers or #s.tiers == 0 then lines[#lines + 1] = "지금 매물이 없습니다" end
     lines[#lines + 1] = grey(string.format("평소가 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
       (s.floor and s.floor > 0) and fmtG(s.floor) or "–"))
+      .. (s.alreadyLowest and color("19c37d", " · 내 매물이 이미 최저가") or "")
     if s.pv and s.sellNet then
       local diff = (s.pv - s.sellNet) * s.count
       if s.state == "process" then
@@ -1334,6 +1379,49 @@ local function buildFrame()
   frame.sellStatus:SetWidth(320)
   frame.sellStatus:SetJustifyH("RIGHT")
   frame.sell = sb
+
+  -- clickable price tiers (like Auctionator's listing view): click one to post at that price
+  sb.tiers = {}
+  for i = 1, SELL_TIERS do
+    local b = CreateFrame("Button", nil, sb, "BackdropTemplate")
+    b:SetSize(86, 30)
+    if i == 1 then
+      b:SetPoint("TOPLEFT", sb.title, "BOTTOMLEFT", 0, -6)
+    else
+      b:SetPoint("LEFT", sb.tiers[i - 1], "RIGHT", 4, 0)
+    end
+    b:SetBackdrop({ bgFile = "Interface\\Buttons\\WHITE8x8", edgeFile = "Interface\\Buttons\\WHITE8x8", edgeSize = 1 })
+    b:SetBackdropColor(1, 1, 1, 0.05)
+    b:SetBackdropBorderColor(0.3, 0.3, 0.3, 1)
+    b:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+    b.text = b:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+    b.text:SetPoint("CENTER")
+    b.text:SetJustifyH("CENTER")
+    b:SetScript("OnClick", function(self)
+      if not self.price then return end
+      local s = selectedSell()
+      if s then s.belowOk = nil end
+      frame.priceBox:ClearFocus()
+      frame.priceBox:SetText(goldText(self.price))
+      M.UpdateSellBox()
+    end)
+    b:SetScript("OnEnter", function(self)
+      if not self.tier then return end
+      local t = self.tier
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:SetText(money(t.price), 1, 1, 1)
+      GameTooltip:AddLine(string.format("다른 판매자 %s개", BreakUpLargeNumbers(t.others)), 0.8, 0.8, 0.8)
+      if t.mine > 0 then GameTooltip:AddLine(string.format("내 매물 %s개", BreakUpLargeNumbers(t.mine)), 0.1, 0.76, 0.49) end
+      GameTooltip:AddLine("누르면 이 가격으로 올립니다", 0.6, 0.6, 0.6)
+      GameTooltip:Show()
+    end)
+    b:SetScript("OnLeave", function() GameTooltip:Hide() end)
+    b:Hide()
+    sb.tiers[i] = b
+  end
+  sb.detail:ClearAllPoints()
+  sb.detail:SetPoint("TOPLEFT", sb.tiers[1], "BOTTOMLEFT", 0, -8)
+  sb.detail:SetPoint("RIGHT", sb, "RIGHT", -250, 0)
 
   styleModeButtons()
   frame:SetScript("OnShow", function()
