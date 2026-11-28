@@ -87,14 +87,46 @@ local function analyze(id)
     cap = math.max(1, math.floor((L.total or 0) * UNKNOWN_SALES_SHARE))
     r.unknownSales = true
   end
-  local q, cost, below = 0, 0, 0
-  for _, lot in ipairs(L.lots) do
-    if lot[1] > maxBuy then break end
-    below = below + lot[2]
-    local take = cap and math.min(lot[2], cap - q) or lot[2]
-    if take > 0 then
-      q = q + take
-      cost = cost + take * lot[1]
+  -- units at or below `limit`, capped; returns quantity, cost, and how many were below the limit
+  local function take(limit)
+    local q, cost, below = 0, 0, 0
+    for _, lot in ipairs(L.lots) do
+      if lot[1] > limit then break end
+      below = below + lot[2]
+      local n = math.min(lot[2], cap - q)
+      if n > 0 then
+        q = q + n
+        cost = cost + n * lot[1]
+      end
+    end
+    return q, cost, below
+  end
+  local q, cost, below = take(maxBuy)
+
+  -- You resell against whatever is still listed after your purchase. If one more day of sales
+  -- beyond your units already reaches a price below the usual price, that is the realistic
+  -- resale price (stops a stale TSM average or a short spike from looking like a bargain).
+  -- Not for ore bought to prospect: that isn't resold.
+  if q > 0 and not r.viaProcess then
+    local depth = q + ((perDay and perDay > 0) and math.floor(perDay) or math.max(1, math.floor((L.total or 0) * 0.05)))
+    local cum, nextPrice = 0, nil
+    for _, lot in ipairs(L.lots) do
+      cum = cum + lot[2]
+      if cum >= depth then
+        nextPrice = lot[1]
+        break
+      end
+    end
+    if nextPrice then
+      local bookRef = math.max(100, math.floor((nextPrice - 1) / 100) * 100) -- undercut to whole silver
+      if bookRef < sellRef then
+        r.bookCapped, r.usualRef = true, sellRef
+        sellRef = bookRef
+        unitValue = sellRef * (1 - ns.AH_CUT)
+        maxBuy = math.floor(unitValue / (1 + net))
+        r.sellRef, r.unitValue, r.maxBuy = sellRef, unitValue, maxBuy
+        q, cost, below = take(maxBuy)
+      end
     end
   end
   r.scannedAt = L.at
@@ -373,7 +405,7 @@ local function rowValues(r)
   v.name = nameText(r)
   if r.viaProcess then v.name = v.name .. " " .. color("d9824b", "감정") end
   v.maxBuy = fmtG(r.maxBuy)
-  v.sellRef = fmtG(r.sellRef)
+  v.sellRef = r.bookCapped and color("e0b54a", fmtG(r.sellRef)) or fmtG(r.sellRef) -- yellow: capped by remaining listings
   if r.state == "buy" then
     v.qty = BreakUpLargeNumbers(r.qty) .. (r.unknownSales and color("e0b54a", "?") or (r.capped and grey("*") or ""))
     v.avg = fmtG(r.avg)
@@ -492,6 +524,9 @@ function M.UpdateBuyBox()
     end
     if r.trend and r.trend < 1 then
       notes[#notes + 1] = string.format("하락 추세 %+.0f%% 반영", (r.trend - 1) * 100)
+    end
+    if r.bookCapped then
+      notes[#notes + 1] = string.format("남은 매물 기준으로 팔 가격 %s → %s", fmtG(r.usualRef), fmtG(r.sellRef))
     end
     if r.more then notes[#notes + 1] = "상한 안쪽 매물이 더 있을 수 있음" end
     if r.viaProcess then notes[#notes + 1] = "감정 가치 기준" end
@@ -703,6 +738,9 @@ function M.UpdateSellBox()
     sb.title:SetText(grey("가방의 품목을 고르세요"))
     sb.detail:SetText("")
     sb.button:Disable()
+    -- nothing selected (or it left the bags): don't leave the previous item's price/quantity behind
+    if not frame.priceBox:HasFocus() then frame.priceBox:SetText("") end
+    if not frame.sqtyBox:HasFocus() then frame.sqtyBox:SetText("") end
     return
   end
   sb.title:SetText(s.name .. (s.rank and (" " .. ns.rankText(s.rank)) or "") .. (s.prov and ("  " .. color("b28cff", "TSM 임시 기준")) or ""))
@@ -840,12 +878,21 @@ sellEvents:SetScript("OnEvent", function(_, event)
   end
 end)
 
+-- the selected mode button stays clickable but highlighted and marked with ●
+local function styleModeButtons()
+  local function style(btn, isOn, label)
+    btn:SetText(isOn and ("● " .. label) or label)
+    if isOn then btn:LockHighlight() else btn:UnlockHighlight() end
+  end
+  style(frame.modeBuy, mode == "buy", "사기")
+  style(frame.modeSell, mode == "sell", "팔기")
+end
+
 function M.SetMode(m)
   mode = m
   frame.buyView:SetShown(m == "buy")
   frame.sellView:SetShown(m == "sell")
-  frame.modeBuy:SetEnabled(m ~= "buy")
-  frame.modeSell:SetEnabled(m ~= "sell")
+  styleModeButtons()
   if m == "sell" then scanBagItems() end
   M.Refresh()
 end
@@ -931,8 +978,9 @@ local function buildFrame()
     M.Refresh()
   end)
 
+  -- summary sits in the empty strip above the button row so it never collides with the controls
   frame.summary = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  frame.summary:SetPoint("TOPRIGHT", -6, -7)
+  frame.summary:SetPoint("BOTTOMRIGHT", frame, "TOPRIGHT", -6, 8)
   frame.summary:SetJustifyH("RIGHT")
 
   -- ---------------- buy view
@@ -995,7 +1043,7 @@ local function buildFrame()
 
   local sb = boxFrame(sv, sl)
   local pl = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  pl:SetPoint("TOPRIGHT", -170, -10)
+  pl:SetPoint("TOPRIGHT", -178, -12)
   pl:SetText("개당 (골드)")
   frame.priceBox = CreateFrame("EditBox", nil, sb, "InputBoxTemplate")
   frame.priceBox:SetSize(80, 20)
@@ -1012,7 +1060,7 @@ local function buildFrame()
     end
   end)
   local sq = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  sq:SetPoint("TOPRIGHT", pl, "BOTTOMRIGHT", 0, -12)
+  sq:SetPoint("TOPRIGHT", pl, "BOTTOMRIGHT", 0, -16)
   sq:SetText("수량")
   frame.sqtyBox = numberBox(sb, 80, "", function() M.UpdateSellBox() end)
   frame.sqtyBox:SetPoint("LEFT", sq, "RIGHT", 8, 0)
@@ -1025,16 +1073,17 @@ local function buildFrame()
     M.UpdateSellBox()
   end)
   sb.button = CreateFrame("Button", nil, sb, "UIPanelButtonTemplate")
-  sb.button:SetSize(130, 26)
-  sb.button:SetPoint("TOPRIGHT", -10, -62)
+  sb.button:SetSize(70, 24)
+  sb.button:SetPoint("TOPRIGHT", -10, -36) -- beside the quantity box, same column as the duration button
   sb.button:SetText("올리기")
   sb.button:SetScript("OnClick", function() M.Post() end)
   frame.sellStatus = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  frame.sellStatus:SetPoint("TOPRIGHT", sb.button, "BOTTOMRIGHT", 0, -6)
+  frame.sellStatus:SetPoint("BOTTOMRIGHT", -10, 8)
+  frame.sellStatus:SetWidth(320)
   frame.sellStatus:SetJustifyH("RIGHT")
   frame.sell = sb
 
-  frame.modeBuy:SetEnabled(false)
+  styleModeButtons()
   frame:SetScript("OnShow", function()
     ns.suppressPanel = true
     if WowMarketPanel then WowMarketPanel:Hide() end
