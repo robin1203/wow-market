@@ -19,7 +19,9 @@ local ROW_H = 22
 local SCAN_TIMEOUT = 6     -- seconds to wait for one search before moving on
 local RESCAN_AFTER = 600   -- a tab re-open rescans if the last scan is older than this
 local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseSortOrder.Price) or 0, reverseSort = false } }
-local MDEFAULTS = { net = 10, days = 3, process = true, duration = 2 }
+-- share: the part of region-wide daily sales you can expect to capture (you compete with other sellers)
+-- minDaily: items selling fewer units per day than this are "판매 느림" and ranked below real buys
+local MDEFAULTS = { net = 10, days = 3, process = true, duration = 2, share = 25, minDaily = 50 }
 local UNKNOWN_SALES_SHARE = 0.10 -- buy cap when daily sales are unknown: 10% of what is listed
 
 local M = {}
@@ -79,9 +81,10 @@ local function analyze(id)
   end
 
   local perDay = ns.tsmValue("DBRegionSoldPerDay", id) or it.sd
+  local myPerDay = perDay and perDay > 0 and perDay * cfg.share / 100 or nil -- what you can sell per day
   local cap
-  if perDay and perDay > 0 then
-    cap = math.max(1, math.floor(perDay * cfg.days))
+  if myPerDay then
+    cap = math.max(1, math.floor(myPerDay * cfg.days))
   else
     -- no idea how fast it sells: don't buy more than a tenth of what is listed
     cap = math.max(1, math.floor((L.total or 0) * UNKNOWN_SALES_SHARE))
@@ -138,19 +141,29 @@ local function analyze(id)
   r.roi = r.avg and (unitValue / r.avg - 1) or nil
   r.capped = cap and below > q
   r.perDay = perDay
+  r.daysToSell = (myPerDay and q > 0) and (q / myPerDay) or nil
   r.more = (not L.full) and L.lots[#L.lots] and L.lots[#L.lots][1] <= maxBuy
-  r.state = q > 0 and "buy" or (L.total == 0 and "empty" or "none")
+  if q > 0 then
+    r.state = (perDay and perDay > 0 and perDay < cfg.minDaily) and "slow" or "buy"
+  else
+    r.state = L.total == 0 and "empty" or "none"
+  end
   return r
 end
 
-local STATE_RANK = { buy = 0, unscanned = 1, none = 2, empty = 3, nobase = 4 }
+local STATE_RANK = { buy = 0, slow = 1, unscanned = 2, none = 3, empty = 4, nobase = 5 }
+local function buyable(r) return r and (r.state == "buy" or r.state == "slow") end
 local function resort()
   wipe(order)
   for id in pairs(results) do order[#order + 1] = id end
   table.sort(order, function(a, b)
     local ra, rb = results[a], results[b]
     if ra.state ~= rb.state then return STATE_RANK[ra.state] < STATE_RANK[rb.state] end
-    if ra.state == "buy" then return ra.profit > rb.profit end
+    if ra.state == "buy" or ra.state == "slow" then
+      -- known sales speed before unknown, then by profit
+      if (ra.unknownSales or false) ~= (rb.unknownSales or false) then return not ra.unknownSales end
+      return ra.profit > rb.profit
+    end
     if ra.state == "unscanned" then return (ra.prelim or -9) > (rb.prelim or -9) end
     return a < b
   end)
@@ -305,7 +318,7 @@ end
 function M.StartPurchase()
   local r = selected and results[selected]
   local qty = frame and tonumber(frame.qtyBox:GetText())
-  if not r or r.state ~= "buy" or not qty or qty < 1 then return end
+  if not buyable(r) or not qty or qty < 1 then return end
   if pending then return end
   pending = { id = r.id, qty = qty, expectedUnit = r.avg, maxBuy = r.maxBuy }
   C_AuctionHouse.StartCommoditiesPurchase(r.id, qty)
@@ -376,18 +389,20 @@ end
 
 -- ------------------------------------------------------------------ UI
 local COLS = {
-  { key = "name", title = "품목", x = 34, w = 190, justify = "LEFT" },
-  { key = "state", title = "판단", x = 228, w = 64, justify = "LEFT" },
-  { key = "qty", title = "살 수량", x = 296, w = 70, justify = "RIGHT" },
-  { key = "avg", title = "평균 단가", x = 370, w = 74, justify = "RIGHT" },
-  { key = "maxBuy", title = "매수 상한", x = 448, w = 74, justify = "RIGHT" },
-  { key = "sellRef", title = "평소가", x = 526, w = 70, justify = "RIGHT" },
-  { key = "profit", title = "예상 이익", x = 600, w = 84, justify = "RIGHT" },
-  { key = "roi", title = "순익률", x = 688, w = 56, justify = "RIGHT" },
+  { key = "name", title = "품목", x = 34, w = 176, justify = "LEFT" },
+  { key = "state", title = "판단", x = 212, w = 58, justify = "LEFT" },
+  { key = "perDay", title = "일 판매", x = 270, w = 60, justify = "RIGHT" },
+  { key = "qty", title = "살 수량", x = 334, w = 64, justify = "RIGHT" },
+  { key = "avg", title = "평균 단가", x = 400, w = 70, justify = "RIGHT" },
+  { key = "maxBuy", title = "매수 상한", x = 472, w = 70, justify = "RIGHT" },
+  { key = "sellRef", title = "평소가", x = 544, w = 66, justify = "RIGHT" },
+  { key = "profit", title = "예상 이익", x = 612, w = 78, justify = "RIGHT" },
+  { key = "roi", title = "순익률", x = 692, w = 52, justify = "RIGHT" },
 }
 
 local STATE_TEXT = {
   buy = color("19c37d", "매수"),
+  slow = color("e0b54a", "판매 느림"),
   unscanned = grey("조회 전"),
   none = grey("상한 초과"),
   empty = grey("매물 없음"),
@@ -406,11 +421,19 @@ local function rowValues(r)
   if r.viaProcess then v.name = v.name .. " " .. color("d9824b", "감정") end
   v.maxBuy = fmtG(r.maxBuy)
   v.sellRef = r.bookCapped and color("e0b54a", fmtG(r.sellRef)) or fmtG(r.sellRef) -- yellow: capped by remaining listings
-  if r.state == "buy" then
+  if r.perDay and r.perDay > 0 then
+    local n = BreakUpLargeNumbers(math.floor(r.perDay + 0.5))
+    v.perDay = r.perDay < mdb().minDaily and color("e0b54a", n) or n
+  else
+    v.perDay = grey("?")
+  end
+  if buyable(r) then
+    local slow = r.state == "slow"
+    local g = slow and grey or function(s) return color("19c37d", s) end
     v.qty = BreakUpLargeNumbers(r.qty) .. (r.unknownSales and color("e0b54a", "?") or (r.capped and grey("*") or ""))
     v.avg = fmtG(r.avg)
-    v.profit = color("19c37d", "+" .. fmtG(r.profit))
-    v.roi = color("19c37d", string.format("%.0f%%", r.roi * 100))
+    v.profit = g("+" .. fmtG(r.profit))
+    v.roi = g(string.format("%.0f%%", r.roi * 100))
   elseif r.state == "unscanned" then
     v.avg = r.min and grey(fmtG(r.min)) or ""
     v.roi = r.prelim and grey(string.format("%.0f%%", r.prelim * 100)) or ""
@@ -461,7 +484,7 @@ function M.Select(id)
   selected = id
   local r = id and results[id]
   if frame and r then
-    frame.qtyBox:SetText(r.state == "buy" and tostring(r.qty) or "")
+    frame.qtyBox:SetText(buyable(r) and tostring(r.qty) or "")
   end
   M.Refresh()
 end
@@ -502,7 +525,7 @@ function M.UpdateBuyBox()
   fb.title:SetText(r.name .. (r.rank and (" " .. ns.rankText(r.rank)) or "") .. (r.prov and ("  " .. color("b28cff", "TSM 임시 기준")) or ""))
   local qty = tonumber(frame.qtyBox:GetText())
   local lines = {}
-  if r.state == "buy" and qty and qty > 0 then
+  if buyable(r) and qty and qty > 0 then
     local total = costFor(r.id, qty)
     if total then
       local avg = total / qty
@@ -519,8 +542,15 @@ function M.UpdateBuyBox()
     local notes = {}
     if r.unknownSales then
       notes[#notes + 1] = color("e0b54a", "판매량 정보 없음 — 올라온 물량의 10%까지만")
-    elseif r.capped then
-      notes[#notes + 1] = string.format("하루 판매 %s개 × %d일로 제한", BreakUpLargeNumbers(math.floor(r.perDay or 0)), mdb().days)
+    else
+      local cfg = mdb()
+      local mine = r.perDay * cfg.share / 100
+      local t = string.format("지역 하루 %s개 × 점유 %d%% → %s개 다 팔리는 데 약 %.1f일",
+        BreakUpLargeNumbers(math.floor(r.perDay + 0.5)), cfg.share, BreakUpLargeNumbers(qty), qty / mine)
+      notes[#notes + 1] = (qty / mine > cfg.days) and color("e0b54a", t) or t
+      if r.state == "slow" then
+        notes[#notes + 1] = color("e0b54a", string.format("하루 판매가 최소 기준 %d개보다 적음", cfg.minDaily))
+      end
     end
     if r.trend and r.trend < 1 then
       notes[#notes + 1] = string.format("하락 추세 %+.0f%% 반영", (r.trend - 1) * 100)
@@ -548,7 +578,7 @@ function M.RefreshBuy()
   local buyCount, buyProfit = 0, 0
   for _, id in ipairs(order) do
     local r = results[id]
-    if r.state == "buy" then buyCount, buyProfit = buyCount + 1, buyProfit + r.profit end
+    if r.state == "buy" then buyCount, buyProfit = buyCount + 1, buyProfit + r.profit end -- slow items not counted
   end
   for i = 1, ROWS do
     local row = rows[i]
@@ -642,6 +672,7 @@ local function sellAnalyze(id, b)
   }
   s.myBuy = ns.tsmValue("AvgBuy", id)
   s.breakeven = s.myBuy and math.ceil(s.myBuy / (1 - ns.AH_CUT)) or nil
+  s.perDay = ns.tsmValue("DBRegionSoldPerDay", id) or (it and it.sd)
   if not it or not it.b or not it.b.min then
     s.state = "nobase"
     return s
@@ -765,6 +796,13 @@ function M.UpdateSellBox()
       l = l .. "  내 매입가 대비 " .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p)))
     end
     lines[#lines + 1] = l
+    if s.perDay and s.perDay > 0 then
+      local share = mdb().share
+      local d = qty / (s.perDay * share / 100)
+      local t = string.format("지역 하루 %s개 · 점유 %d%%면 다 팔리는 데 약 %.1f일",
+        BreakUpLargeNumbers(math.floor(s.perDay + 0.5)), share, d)
+      lines[#lines + 1] = d > 7 and color("e0b54a", t .. " — 나눠 올리기를 권합니다") or grey(t)
+    end
     local dep = C_AuctionHouse.CalculateCommodityDeposit(s.id, mdb().duration, qty)
     lines[#lines + 1] = grey("보증금 " .. money(dep or 0) .. " (팔리면 돌려받고 취소·만료되면 잃음)")
     if s.floor and price < s.floor then
@@ -990,26 +1028,53 @@ local function buildFrame()
 
   local l1 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   l1:SetPoint("LEFT", frame.scanBtn, "RIGHT", 12, 0)
-  l1:SetText("목표 순익 %")
+  l1:SetText("순익 %")
   frame.netBox = numberBox(bv, 32, cfg.net, function(v)
     if v and v >= 0 and v <= 200 then mdb().net = v reanalyzeAll() M.Refresh() end
   end)
   frame.netBox:SetPoint("LEFT", l1, "RIGHT", 8, 0)
   local l2 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   l2:SetPoint("LEFT", frame.netBox, "RIGHT", 12, 0)
-  l2:SetText("재고 일수")
+  l2:SetText("재고일")
   frame.daysBox = numberBox(bv, 28, cfg.days, function(v)
     if v and v >= 1 and v <= 60 then mdb().days = v reanalyzeAll() M.Refresh() end
   end)
   frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 8, 0)
+  local l4 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l4:SetPoint("LEFT", frame.daysBox, "RIGHT", 12, 0)
+  l4:SetText("점유 %")
+  frame.shareBox = numberBox(bv, 28, cfg.share, function(v)
+    if v and v >= 1 and v <= 100 then mdb().share = v reanalyzeAll() M.Refresh() end
+  end)
+  frame.shareBox:SetPoint("LEFT", l4, "RIGHT", 8, 0)
+  local l5 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l5:SetPoint("LEFT", frame.shareBox, "RIGHT", 12, 0)
+  l5:SetText("최소 일판매")
+  frame.minBox = numberBox(bv, 40, cfg.minDaily, function(v)
+    if v and v >= 0 then mdb().minDaily = v reanalyzeAll() M.Refresh() end
+  end)
+  frame.minBox:SetPoint("LEFT", l5, "RIGHT", 8, 0)
+  for _, w in ipairs({ { l1, "목표 순익: 평소가에 되팔 때 수수료 빼고 남겨야 할 %" },
+                       { l2, "며칠 안에 팔 수 있는 만큼만 살지" },
+                       { l4, "지역 하루 판매량 중 내가 가져갈 수 있다고 볼 몫 (다른 판매자와 나눠 팔기 때문)" },
+                       { l5, "하루 판매량이 이보다 적으면 '판매 느림'으로 내려 보냅니다" } }) do
+    local hit = CreateFrame("Frame", nil, bv)
+    hit:SetAllPoints(w[1])
+    hit:SetScript("OnEnter", function(self)
+      GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+      GameTooltip:SetText(w[2], 1, 1, 1, 1, true)
+      GameTooltip:Show()
+    end)
+    hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  end
   local pc = CreateFrame("CheckButton", nil, bv, "UICheckButtonTemplate")
   pc:SetSize(22, 22)
-  pc:SetPoint("LEFT", frame.daysBox, "RIGHT", 10, 0)
+  pc:SetPoint("LEFT", frame.minBox, "RIGHT", 10, 0)
   pc:SetChecked(cfg.process)
   pc:SetScript("OnClick", function(self) mdb().process = self:GetChecked() and true or false reanalyzeAll() M.Refresh() end)
   local l3 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   l3:SetPoint("LEFT", pc, "RIGHT", 2, 0)
-  l3:SetText("감정 포함")
+  l3:SetText("감정")
 
   frame.list = buildTable(bv, COLS, rows, function(id) M.Select(id) end,
     function(delta) offset = math.max(0, offset - delta * 3) end)
