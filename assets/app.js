@@ -53,7 +53,7 @@
 
   const $ = (id) => document.getElementById(id);
   const state = {
-    items: [], categories: [], meta: {}, latest: null, signals: null, tsm: loadTSM(),
+    items: [], categories: [], meta: {}, latest: null, signals: null, tsm: loadTSM(), events: [],
     tab: load('tab', '전체'), range: load('range', '14d'), sort: load('sort', 'default'),
     size: load('size', 'p1000'), onlyBuy: load('onlyBuy', '') === '1', q: '',
     series: new Map(), // id -> {t:[], min:[], p500:[], ...}
@@ -491,6 +491,54 @@
     return card;
   }
 
+  // ---------- events (patches, season starts…) as vertical lines on charts ----------
+  function parseEvents(cfg) {
+    return ((cfg && cfg.events) || []).map((e) => {
+      const m = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}:\d{2}))?$/.exec(String(e.date || '').trim());
+      if (!m) return null;
+      const ts = Date.parse(`${m[1]}T${m[2] || '00:00'}:00+09:00`) / 1000;
+      return isFinite(ts) ? { ts, label: String(e.label || ''), kind: e.kind || '' } : null;
+    }).filter(Boolean).sort((a, b) => a.ts - b.ts);
+  }
+  function eventsPlugin(withLabels) {
+    return {
+      hooks: {
+        draw: [(u) => {
+          const evs = state.events;
+          if (!evs.length) return;
+          const { min, max } = u.scales.x;
+          const dpr = devicePixelRatio || 1;
+          const ctx = u.ctx;
+          ctx.save();
+          ctx.strokeStyle = css('--accent');
+          ctx.fillStyle = css('--accent');
+          ctx.globalAlpha = withLabels ? 0.85 : 0.5;
+          ctx.setLineDash([3 * dpr, 3 * dpr]);
+          ctx.lineWidth = dpr;
+          ctx.font = `${11 * dpr}px sans-serif`;
+          let row = 0;
+          for (const e of evs) {
+            if (e.ts < min || e.ts > max) continue;
+            const x = Math.round(u.valToPos(e.ts, 'x', true)) + 0.5;
+            ctx.beginPath();
+            ctx.moveTo(x, u.bbox.top);
+            ctx.lineTo(x, u.bbox.top + u.bbox.height);
+            ctx.stroke();
+            if (withLabels) {
+              const w = ctx.measureText(e.label).width;
+              const right = u.bbox.left + u.bbox.width;
+              // labels near the right edge go on the left side of the line
+              const tx = x + 4 * dpr + w > right ? x - 4 * dpr - w : x + 4 * dpr;
+              ctx.fillText(e.label, tx, u.bbox.top + (12 + 14 * (row % 3)) * dpr);
+              row += 1;
+            }
+          }
+          ctx.restore();
+        }],
+      },
+    };
+  }
+
   // price column to draw as the dashed line: the chosen size, falling back to p500 (daily files / old rows)
   function sizeSeries(s) {
     const k = state.size === 'min' ? 'p500' : state.size;
@@ -526,6 +574,7 @@
       select: { show: false },
       scales: { x: { time: true } },
       axes: [{ show: false }, { show: false }],
+      plugins: [eventsPlugin(false)],
       series: seriesOpts(false, ss.key),
       hooks: {
         setCursor: [(u) => {
@@ -613,8 +662,9 @@
       ] : []),
     ].join('');
 
-    $('dlgFoot').innerHTML = `<a href="https://www.wowhead.com/ko/item=${it.id}" target="_blank" rel="noopener">Wowhead에서 보기 ↗</a>
-      <span>${range.src === 'daily' ? '90일 이상은 하루 평균값으로 표시됩니다.' : '드래그해서 확대, 더블클릭으로 원래대로.'}</span>`;
+    const evLink = gh ? ` <a href="https://github.com/${gh.owner}/${gh.repo}/actions/workflows/add-event.yml" target="_blank" rel="noopener">이벤트 추가 ↗</a>` : '';
+    $('dlgFoot').innerHTML = `<a href="https://www.wowhead.com/ko/item=${it.id}" target="_blank" rel="noopener">Wowhead에서 보기 ↗</a>${evLink}
+      <span>${range.src === 'daily' ? '90일 이상은 하루 평균값으로 표시됩니다.' : '드래그해서 확대, 더블클릭으로 원래대로.'} 주황 점선 = 이벤트(패치·시즌 등)</span>`;
 
     if (dlgChart) { dlgChart.destroy(); dlgChart = null; }
     const cbox = $('dlgChart');
@@ -643,6 +693,7 @@
       width: cbox.clientWidth, height: 320,
       cursor: { y: false, drag: { x: true, y: false } },
       scales: { x: { time: true } },
+      plugins: [eventsPlugin(true)],
       series,
       axes: [
         { ...axis, values: (u, ts) => ts.map((t) => (state.range === '1d' ? fmtTime(t, false) : fmtDate(t))) },
@@ -665,12 +716,14 @@
   // ---------- wiring ----------
   async function refresh(full) {
     if (full) fileCache.clear();
-    const [items, latest, meta, signals] = await Promise.all([
+    const [items, latest, meta, signals, events] = await Promise.all([
       fetch('items.json', { cache: 'no-cache' }).then((r) => r.json()).catch(() => null),
       getJSON('latest.json', true),
       getJSON('meta.json', true),
       getJSON('signals.json', true),
+      fetch('events.json', { cache: 'no-cache' }).then((r) => (r.ok ? r.json() : null)).catch(() => null),
     ]);
+    state.events = parseEvents(events);
     if (items) {
       state.items = items.items || [];
       state.categories = items.categories || [];
@@ -735,7 +788,10 @@
       $(closeId).addEventListener('click', () => $(dlgId).close());
       $(dlgId).addEventListener('click', (e) => { if (e.target === e.currentTarget) e.currentTarget.close(); });
     }
-    $('detail').addEventListener('close', () => { if (dlgChart) { dlgChart.destroy(); dlgChart = null; } });
+    // 'close' fires asynchronously: if another item was opened meanwhile, keep its chart
+    $('detail').addEventListener('close', () => {
+      if (!$('detail').open && dlgChart) { dlgChart.destroy(); dlgChart = null; }
+    });
     $('reloadBtn').addEventListener('click', () => refresh(true));
 
     $('tsmBtn').classList.toggle('on', !!state.tsm);

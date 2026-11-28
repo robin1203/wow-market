@@ -15,7 +15,7 @@ on:
       category:
         description: "분류 (추가할 때)"
         type: choice
-        options: [광석, 보석, 약초, 영약, 물약, 음식, 가죽, 천, 기타]
+        options: [광석, 보석, 부산물, 약초, 영약, 물약, 음식, 티끌, 가죽, 천, 기타]
         default: 기타
 
 permissions:

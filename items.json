@@ -1,5 +1,5 @@
 {
-  "categories": ["광석", "보석", "약초", "영약", "음식", "기타"],
+  "categories": ["광석", "보석", "부산물", "약초", "영약", "물약", "음식", "티끌", "기타"],
   "items": [
     {"id": 237359, "name": "광명구리 광석", "category": "광석", "rank": 1},
     {"id": 237361, "name": "광명구리 광석", "category": "광석", "rank": 2},
@@ -28,6 +28,17 @@
     {"id": 242608, "name": "영원노래 다이아몬드", "category": "보석", "rank": 1},
     {"id": 242712, "name": "영원노래 다이아몬드", "category": "보석", "rank": 2},
 
+    {"id": 242620, "name": "아른거리는 보석 가루", "category": "부산물", "rank": 1},
+    {"id": 242621, "name": "아른거리는 보석 가루", "category": "부산물", "rank": 2},
+    {"id": 240972, "name": "신도레이 렌즈", "category": "부산물", "rank": 1},
+    {"id": 240973, "name": "신도레이 렌즈", "category": "부산물", "rank": 2},
+    {"id": 240974, "name": "만화 분광경", "category": "부산물", "rank": 1},
+    {"id": 240975, "name": "만화 분광경", "category": "부산물", "rank": 2},
+    {"id": 242787, "name": "결정 유리", "category": "부산물", "rank": 1},
+    {"id": 242786, "name": "결정 유리", "category": "부산물", "rank": 2},
+    {"id": 242788, "name": "어스름장막 돌", "category": "부산물", "rank": 1},
+    {"id": 242789, "name": "어스름장막 돌", "category": "부산물", "rank": 2},
+
     {"id": 236761, "name": "평온의 꽃송이", "category": "약초", "rank": 1},
     {"id": 236767, "name": "평온의 꽃송이", "category": "약초", "rank": 2},
     {"id": 236770, "name": "핏빛찔레", "category": "약초", "rank": 1},
@@ -51,6 +62,29 @@
     {"id": 241335, "name": "흉포한 명예의 탈라시안 영약", "category": "영약", "rank": 1},
     {"id": 241334, "name": "흉포한 명예의 탈라시안 영약", "category": "영약", "rank": 2},
 
+    {"id": 241289, "name": "무모함의 물약", "category": "물약", "rank": 1},
+    {"id": 241288, "name": "무모함의 물약", "category": "물약", "rank": 2},
+    {"id": 241309, "name": "빛의 잠재력", "category": "물약", "rank": 1},
+    {"id": 241308, "name": "빛의 잠재력", "category": "물약", "rank": 2},
+    {"id": 241297, "name": "열광의 물약", "category": "물약", "rank": 1},
+    {"id": 241296, "name": "열광의 물약", "category": "물약", "rank": 2},
+    {"id": 241293, "name": "날뛰는 방종의 비약", "category": "물약", "rank": 1},
+    {"id": 241292, "name": "날뛰는 방종의 비약", "category": "물약", "rank": 2},
+    {"id": 268954, "name": "혼돈의 추출물", "category": "물약", "rank": 1},
+    {"id": 268955, "name": "혼돈의 추출물", "category": "물약", "rank": 2},
+    {"id": 241303, "name": "공허장막 용액", "category": "물약", "rank": 1},
+    {"id": 241302, "name": "공허장막 용액", "category": "물약", "rank": 2},
+    {"id": 271886, "name": "액화 광택제", "category": "물약", "rank": 1},
+    {"id": 271887, "name": "액화 광택제", "category": "물약", "rank": 2},
+    {"id": 271883, "name": "농축된 실버문 생명력 물약", "category": "물약", "rank": 1},
+    {"id": 271884, "name": "농축된 실버문 생명력 물약", "category": "물약", "rank": 2},
+    {"id": 241305, "name": "실버문 생명력 물약", "category": "물약", "rank": 1},
+    {"id": 241304, "name": "실버문 생명력 물약", "category": "물약", "rank": 2},
+    {"id": 241301, "name": "빛주입 마나 물약", "category": "물약", "rank": 1},
+    {"id": 241300, "name": "빛주입 마나 물약", "category": "물약", "rank": 2},
+    {"id": 241307, "name": "원기 회복 혈청", "category": "물약", "rank": 1},
+    {"id": 241306, "name": "원기 회복 혈청", "category": "물약", "rank": 2},
+
     {"id": 242275, "name": "왕실 구이", "category": "음식"},
     {"id": 255847, "name": "초월적인 왕실 구이", "category": "음식"},
     {"id": 255846, "name": "하란다르 기념상", "category": "음식"},
@@ -70,6 +104,11 @@
     {"id": 242272, "name": "쿠엘도레이 잡탕", "category": "음식"},
     {"id": 275260, "name": "복어 요리", "category": "음식"},
     {"id": 275258, "name": "맹독 양념 튀김", "category": "음식"},
-    {"id": 242285, "name": "뒤틀린 지혜 날개", "category": "음식"}
+    {"id": 242285, "name": "뒤틀린 지혜 날개", "category": "음식"},
+
+    {"id": 236949, "name": "빛의 티끌", "category": "티끌"},
+    {"id": 236950, "name": "원시 마력의 티끌", "category": "티끌"},
+    {"id": 236951, "name": "야생 마력의 티끌", "category": "티끌"},
+    {"id": 236952, "name": "순수한 공허의 티끌", "category": "티끌"}
   ]
 }

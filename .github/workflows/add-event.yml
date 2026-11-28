@@ -1,0 +1,67 @@
+name: 이벤트 추가
+
+on:
+  workflow_dispatch:
+    inputs:
+      date:
+        description: "날짜 (KST) — 2027-02-03 또는 2027-02-03 08:00"
+        type: string
+        required: true
+      label:
+        description: "내용 — 예: 시즌3 시작, 12.1 패치, 새 공격대 개방"
+        type: string
+        required: true
+      kind:
+        description: "종류"
+        type: choice
+        options: [패치, 시즌, 공격대, 이벤트, 기록, 기타]
+        default: 패치
+
+permissions:
+  contents: write
+
+concurrency:
+  group: manage-items
+  cancel-in-progress: false
+
+jobs:
+  add:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 추가
+        env:
+          IN_DATE: ${{ inputs.date }}
+          IN_LABEL: ${{ inputs.label }}
+          IN_KIND: ${{ inputs.kind }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          date = os.environ["IN_DATE"].strip()
+          if not re.fullmatch(r"\d{4}-\d{2}-\d{2}( \d{2}:\d{2})?", date):
+              raise SystemExit(f"날짜 형식이 맞지 않습니다: {date!r} (예: 2027-02-03 또는 2027-02-03 08:00)")
+          with open("events.json", encoding="utf-8-sig") as f:
+              cfg = json.load(f)
+          cfg.setdefault("events", []).append(
+              {"date": date, "label": os.environ["IN_LABEL"].strip(), "kind": os.environ["IN_KIND"]})
+          cfg["events"].sort(key=lambda e: e["date"])
+          rows = ",\n".join("    " + json.dumps(e, ensure_ascii=False) for e in cfg["events"])
+          with open("events.json", "w", encoding="utf-8", newline="\n") as f:
+              f.write('{\n  "events": [\n' + rows + "\n  ]\n}\n")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(f"## 이벤트 추가\n\n- {date} · {os.environ['IN_KIND']} · {os.environ['IN_LABEL']}\n")
+          PY
+
+      - name: 저장
+        env:
+          IN_LABEL: ${{ inputs.label }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add events.json
+          git diff --cached --quiet && exit 0
+          git commit -q -m "event: ${IN_LABEL}"
+          git pull -q --rebase
+          git push -q
