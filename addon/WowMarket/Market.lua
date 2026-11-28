@@ -122,7 +122,7 @@ local function analyze(id)
       end
     end
     if nextPrice then
-      local bookRef = math.max(100, math.floor((nextPrice - 1) / 100) * 100) -- undercut to whole silver
+      local bookRef = nextPrice -- you'd match it (same price sells newest-first), no undercut needed
       if bookRef < sellRef then
         r.bookCapped, r.usualRef = true, sellRef
         sellRef = bookRef
@@ -608,7 +608,7 @@ end
 -- ------------------------------------------------------------------ sell view
 -- Every tracked item in your bags: current lowest price, how much sits near it (the wall), a
 -- suggested listing price and a floor you probably shouldn't go below. [올리기] posts it.
---   suggested = just under the current lowest (whole silver), or your own price if you already
+--   suggested = the current lowest price (same-price listings sell newest-first), or your own price if you already
 --               hold the lowest listing; never below the floor
 --   floor     = max(your break-even = cost of the units you hold (TSM SmartAvgBuy, else AvgBuy) / 0.95,
 --               the usual cheap end = 14-day p25)
@@ -705,7 +705,9 @@ local function sellAnalyze(id, b)
       s.wall = s.wall + lot[2]
     end
   end
-  local target = s.min and math.max(100, math.floor((s.min - 1) / 100) * 100) or s.usual
+  -- Same-price commodity listings sell last-in-first-out, so matching the lowest price already puts
+  -- you first in line; undercutting only lowers the price for everyone.
+  local target = s.min or s.usual
   if L.ownMin and (not s.min or L.ownMin <= s.min) then
     target = L.ownMin
     s.alreadyLowest = true
