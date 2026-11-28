@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>WoW 시세판</title>
+  <meta name="description" content="WoW 한국 서버 거래소 재료 시세 추적">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='6' width='20' height='20' rx='3' transform='rotate(45 16 16)' fill='%23d9824b'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.min.css">
+  <link rel="stylesheet" href="assets/style.css">
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>WoW 시세판</h1>
+        <p class="sub">KR · 거래소 재료 시세</p>
+      </div>
+    </div>
+    <div class="status" id="status">불러오는 중…</div>
+    <div class="top-actions">
+      <a class="btn" id="addBtn" target="_blank" rel="noopener" hidden>+ 품목 추가/삭제</a>
+      <button class="btn icon" id="reloadBtn" title="새로고침" aria-label="새로고침">↻</button>
+    </div>
+  </header>
+
+  <nav class="controls">
+    <div class="tabs" id="tabs" role="tablist"></div>
+    <div class="filters">
+      <div class="seg" id="ranges" role="group" aria-label="기간"></div>
+      <input id="search" type="search" placeholder="이름 또는 item ID" autocomplete="off">
+      <select id="sort" aria-label="정렬">
+        <option value="default">기본 순서</option>
+        <option value="name">이름순</option>
+        <option value="up">많이 오른 순</option>
+        <option value="down">많이 내린 순</option>
+        <option value="price">비싼 순</option>
+      </select>
+    </div>
+  </nav>
+
+  <main>
+    <div class="legend">
+      <span><i class="sw min"></i>최저가</span>
+      <span><i class="sw p500"></i>500개 살 때 평균 단가</span>
+      <span class="hint">카드를 누르면 크게 볼 수 있어요</span>
+    </div>
+    <div class="grid" id="grid"></div>
+    <p class="empty" id="empty" hidden></p>
+  </main>
+
+  <dialog id="detail">
+    <div class="dlg-head">
+      <div class="dlg-title" id="dlgTitle"></div>
+      <button class="btn icon" id="dlgClose" aria-label="닫기">✕</button>
+    </div>
+    <div class="dlg-stats" id="dlgStats"></div>
+    <div class="dlg-chart" id="dlgChart"></div>
+    <div class="dlg-foot" id="dlgFoot"></div>
+  </dialog>
+
+  <script src="https://cdn.jsdelivr.net/npm/uplot@1.6.30/dist/uPlot.iife.min.js"></script>
+  <script src="assets/app.js"></script>
+</body>
+</html>

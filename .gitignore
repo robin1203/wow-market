@@ -1,0 +1,5 @@
+# local test data (real data lives on the `data` branch)
+/data/
+__pycache__/
+*.pyc
+.claude/

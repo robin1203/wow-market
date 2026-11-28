@@ -1,0 +1,68 @@
+name: 품목 추가/삭제
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "할 일"
+        type: choice
+        options: [추가, 삭제, 검색만]
+        default: 추가
+      query:
+        description: "아이템 이름(일부도 가능) 또는 item ID (여러 개는 쉼표로)"
+        type: string
+        required: true
+      category:
+        description: "분류 (추가할 때)"
+        type: choice
+        options: [광석, 보석, 약초, 영약, 물약, 음식, 가죽, 천, 기타]
+        default: 기타
+
+permissions:
+  contents: write
+
+concurrency:
+  group: manage-items
+  cancel-in-progress: false
+
+jobs:
+  manage:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 실행
+        env:
+          BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
+          BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_QUERY: ${{ inputs.query }}
+          INPUT_CATEGORY: ${{ inputs.category }}
+        run: |
+          case "$INPUT_ACTION" in
+            추가) act=add ;;
+            삭제) act=remove ;;
+            *) act=search ;;
+          esac
+          python scripts/manage_items.py --action "$act" --query "$INPUT_QUERY" --category "$INPUT_CATEGORY"
+
+      - name: 저장
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add items.json
+          if git diff --cached --quiet; then
+            echo "변경 없음"
+            exit 0
+          fi
+          git commit -q -m "items: ${INPUT_ACTION} ${INPUT_QUERY}"
+          git pull -q --rebase
+          git push -q
+        env:
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_QUERY: ${{ inputs.query }}

@@ -1,0 +1,61 @@
+name: 시세 수집
+
+on:
+  schedule:
+    # Blizzard updates the commodity snapshot about once an hour.
+    # Checking twice an hour catches each update sooner; duplicate snapshots are skipped.
+    - cron: "7,37 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: 코드 가져오기
+        uses: actions/checkout@v4
+
+      - name: 데이터 브랜치 가져오기
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          url="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
+          if git ls-remote --exit-code --heads "$url" data >/dev/null 2>&1; then
+            git clone --depth 1 --branch data "$url" data
+          else
+            echo "data 브랜치가 없어서 새로 만듭니다."
+            mkdir data && cd data
+            git init -q -b data
+            git remote add origin "$url"
+            printf '# 시세 데이터\n\n수집 워크플로가 자동으로 관리하는 브랜치입니다. 직접 수정하지 마세요.\n' > README.md
+          fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 시세 수집
+        env:
+          BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
+          BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+        run: python scripts/collect.py --data-dir data --items items.json
+
+      - name: 저장
+        working-directory: data
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "변경 없음"
+            exit 0
+          fi
+          git commit -q -m "snapshot $(date -u +%Y-%m-%dT%H:%MZ)"
+          git push -q origin HEAD:data
