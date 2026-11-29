@@ -354,7 +354,12 @@ end)
 -- Records: like prospecting — C_TradeSkillUI.CraftRecipe gives the recipe and the reagents chosen for
 --   one craft, finished casts are counted, TRADE_SKILL_ITEM_CRAFTED_RESULT gives each result (its
 --   quantity already includes multicraft) and resourcefulness refunds.
---   WowMarketDB.crafts[recipeID] = { casts, out = {[itemID] = units}, used = {[itemID] = units} }.
+--   WowMarketDB.crafts[recipeID] = { casts, out = {[itemID] = units}, used = {[itemID] = units}, usedCasts }.
+--   Reagents used (with their quality) come from the reagent list passed to CraftRecipe when it covers
+--   every required slot; otherwise (the UI usually leaves basic reagents out) from counting every
+--   quality of each reagent in bags + banks before and after the batch — refunds are already back by
+--   then. If a reagent comes INTO your inventory mid-batch the count is useless: that batch keeps its
+--   results but adds nothing to `used`/`usedCasts` (cost per craft = used / usedCasts).
 --   Crafts made with concentration go to craftsConc instead (they force a better quality, so they
 --   would make normal crafts look better than they are). Crafting orders are not recorded.
 local MIN_CRAFT_SAMPLE = 10
@@ -415,6 +420,43 @@ local function onTradeSkillList()
   end)
 end
 
+-- everything a craft can take reagents from: bags, reagent bag, bank, warband bank
+local function stockCount(id)
+  local ok, n = pcall(C_Item.GetItemCount, id, true, false, true, true)
+  return ok and n or 0
+end
+
+-- required reagent slots of a recipe: { {ids per quality}, ... }
+local function requiredSlots(recipeID)
+  local slots = {}
+  local ok, sc = pcall(C_TradeSkillUI.GetRecipeSchematic, recipeID, false)
+  if ok and sc then
+    for _, slot in ipairs(sc.reagentSlotSchematics or {}) do
+      if slot.required and slot.reagents and #slot.reagents > 0 then
+        local ids = {}
+        for i, r in ipairs(slot.reagents) do ids[i] = r.itemID end
+        slots[#slots + 1] = ids
+      end
+    end
+  end
+  return slots
+end
+
+-- A reagent count going UP mid-batch is fine when it's a resourcefulness refund (credit); anything
+-- else (bought, mailed, taken from somewhere) makes the before/after count meaningless.
+local function trackRises(r)
+  for id, prev in pairs(r.last) do
+    local n = stockCount(id)
+    if n > prev then r.credit[id] = (r.credit[id] or 0) - (n - prev) end
+    r.last[id] = n
+  end
+end
+local function stockAdded(r)
+  trackRises(r) -- catch a rise since the last bag event
+  for _, c in pairs(r.credit) do if c < 0 then return true end end -- a rise no refund explains
+  return false
+end
+
 local function finishCraft()
   local r = craftRec
   craftRec = nil
@@ -428,14 +470,38 @@ local function finishCraft()
     c.out[id] = (c.out[id] or 0) + n
     parts[#parts + 1] = string.format("%s %d", itemName(id), n)
   end
-  for id, n in pairs(r.used) do
-    c.used[id] = (c.used[id] or 0) + math.max(0, n - (r.refund[id] or 0))
+  -- reagents actually used, by quality
+  local used, how
+  if r.perAll and next(r.used) then
+    used, how = {}, "재료 목록"
+    for id, n in pairs(r.used) do used[id] = math.max(0, n - (r.refund[id] or 0)) end
+  elseif next(r.start) and not stockAdded(r) then
+    used, how = {}, "재고 차이"
+    for id, before in pairs(r.start) do
+      local d = before - stockCount(id)
+      if d > 0 then used[id] = d end
+    end
+    if not next(used) then used = nil end
+  end
+  local reagentParts = {}
+  if used then
+    for id, n in pairs(used) do
+      c.used[id] = (c.used[id] or 0) + n
+      reagentParts[#reagentParts + 1] = string.format("%s %d", itemName(id), n)
+    end
+    c.usedCasts = (c.usedCasts or 0) + r.casts
   end
   db[key][r.recipe] = c
   table.sort(parts)
+  table.sort(reagentParts)
   local rc = db.recipes and db.recipes[r.recipe]
   print(string.format("|cffd9824b[시세판]|r 제작 기록: %s %d회%s → %s  |cff8b928f(누적 %d회)|r",
     (rc and rc.name) or ("레시피 " .. r.recipe), r.casts, r.conc and " (집중)" or "", table.concat(parts, ", "), c.casts))
+  if used then
+    print("|cff8b928f   재료 (" .. how .. "): " .. table.concat(reagentParts, ", ") .. "|r")
+  else
+    print("|cff8b928f   재료는 기록 못함 (제작 중 재료가 들어옴)|r")
+  end
 end
 
 hooksecurefunc(C_TradeSkillUI, "CraftRecipe", function(recipeID, _, craftingReagents, _, orderID, applyConcentration)
@@ -445,16 +511,31 @@ hooksecurefunc(C_TradeSkillUI, "CraftRecipe", function(recipeID, _, craftingReag
   local conc = applyConcentration and true or false
   if craftRec and (craftRec.recipe ~= recipeID or craftRec.conc ~= conc) then finishCraft() end
   if not craftRec then
-    craftRec = { recipe = recipeID, conc = conc, casts = 0, out = {}, used = {}, refund = {}, ops = {}, per = {}, last = GetTime() }
+    -- this hook runs before the cast, so the counts are still the "before" amounts
+    local slots = requiredSlots(recipeID)
+    local start = {}
+    for _, ids in ipairs(slots) do
+      for _, id in ipairs(ids) do start[id] = stockCount(id) end
+    end
+    craftRec = { recipe = recipeID, conc = conc, casts = 0, out = {}, used = {}, refund = {}, ops = {}, per = {},
+                 slots = slots, start = start, last = {}, credit = {}, perAll = true, lastSeen = GetTime() }
+    for id, n in pairs(start) do craftRec.last[id] = n end
   end
-  -- reagents the window put into one craft (quality choice included)
+  -- reagents passed for one craft (quality choice included) — usable only if every slot is in it
   local per = {}
   for _, r in ipairs(craftingReagents or {}) do
     local id = r.itemID or (r.reagent and r.reagent.itemID)
     if id and r.quantity and r.quantity > 0 then per[id] = (per[id] or 0) + r.quantity end
   end
+  local complete = #craftRec.slots > 0
+  for _, ids in ipairs(craftRec.slots) do
+    local found = false
+    for _, id in ipairs(ids) do if per[id] then found = true end end
+    if not found then complete = false end
+  end
   craftRec.per = per
-  craftRec.last = GetTime()
+  craftRec.perComplete = complete
+  craftRec.lastSeen = GetTime()
 end)
 
 -- per-unit price for crafting maths: fixed price, live lowest, collector's last lowest, TSM market, vendor
@@ -485,14 +566,18 @@ local function craftValue(rid)
   local res = { rid = rid, name = rc.name, casts = rec and rec.casts or 0, recorded = recorded,
                 reagents = {}, outputs = {}, missing = 0 }
   local cost = 0
+  -- reagent use is known from batches whose reagents could be counted (usedCasts); older records
+  -- (before this was recorded) only have results
+  local usedCasts = rec and rec.usedCasts or 0
+  res.usedCasts = usedCasts
   for _, slot in ipairs(rc.reagents) do
     local done = false
-    if recorded then
+    if usedCasts > 0 then
       for _, id in ipairs(slot.ids) do
         local u = rec.used[id]
         if u and u > 0 then
           done = true
-          local per = u / rec.casts
+          local per = u / usedCasts
           local p, src = unitPrice(id)
           if p then cost = cost + per * p else res.missing = res.missing + 1 end
           res.reagents[#res.reagents + 1] = { id = id, per = per, price = p, src = src }
@@ -511,6 +596,8 @@ local function craftValue(rid)
         res.missing = res.missing + 1
       end
       res.reagents[#res.reagents + 1] = { id = bid or slot.ids[1], per = slot.qty, price = best, src = bsrc, cheapest = true }
+      -- several qualities and no record of which one you use: the cost may be far too low
+      if #slot.ids > 1 then res.qualityUnknown = true end
     end
   end
   local value = 0
@@ -560,8 +647,12 @@ local function onSpellSucceeded(unit, spellID)
   end
   if craftRec and unit == "player" and spellID and spellID == (craftRec.spell or craftRec.recipe) then
     craftRec.casts = craftRec.casts + 1
-    for id, q in pairs(craftRec.per) do craftRec.used[id] = (craftRec.used[id] or 0) + q end
-    craftRec.last = GetTime()
+    if craftRec.perComplete then
+      for id, q in pairs(craftRec.per) do craftRec.used[id] = (craftRec.used[id] or 0) + q end
+    else
+      craftRec.perAll = false
+    end
+    craftRec.lastSeen = GetTime()
   end
 end
 local function onCraftResultCraft(data)
@@ -573,11 +664,16 @@ local function onCraftResultCraft(data)
     if op then r.ops[op] = true end
     for _, ret in pairs(data.resourcesReturned) do
       local rid = ret.reagent and ret.reagent.itemID
-      if rid then r.refund[rid] = (r.refund[rid] or 0) + (ret.quantity or 0) end
+      if rid then
+        local q = ret.quantity or 0
+        r.refund[rid] = (r.refund[rid] or 0) + q
+        r.credit[rid] = (r.credit[rid] or 0) + q -- explains a later (or earlier) rise in that reagent's count
+      end
     end
   end
-  r.last = GetTime()
+  r.lastSeen = GetTime()
 end
+
 local function onCraftResult(data)
   if craftRec and type(data) == "table" then return onCraftResultCraft(data) end
   if not autoRec or type(data) ~= "table" then return end
@@ -598,6 +694,7 @@ local function onCraftResult(data)
   autoRec.last = GetTime()
 end
 local function onBagUpdate()
+  if craftRec then trackRises(craftRec) end
   -- ore coming INTO the bags (purchase, mail, bank) makes the bag drop meaningless for this batch
   if not autoRec then return end
   local n = bagCount(autoRec.ore)
@@ -607,7 +704,7 @@ end
 
 C_Timer.NewTicker(3, function()
   if autoRec and GetTime() - autoRec.last > AUTO_IDLE then finishAuto() end
-  if craftRec and GetTime() - craftRec.last > AUTO_IDLE then finishCraft() end
+  if craftRec and GetTime() - craftRec.lastSeen > AUTO_IDLE then finishCraft() end
 end)
 
 -- current price for a size: live if we have it, else the last hourly snapshot

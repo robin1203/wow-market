@@ -1125,6 +1125,8 @@ local function craftRowValues(c)
     local good = c.profit > 0
     v.profit = color(good and "19c37d" or "e5604f", (good and "+" or "-") .. fmtG(math.abs(c.profit)))
     v.roi = c.roi and color(good and "19c37d" or "e5604f", string.format("%.0f%%", c.roi * 100)) or ""
+    -- reagent quality unknown (priced at the cheapest): mark the profit as unreliable
+    if c.qualityUnknown then v.profit = v.profit .. color("e0b54a", "?") end
   end
   if c.perDay and c.perDay > 0 then
     local n = BreakUpLargeNumbers(math.floor(c.perDay + 0.5))
@@ -1172,13 +1174,18 @@ function M.UpdateCraftBox()
       priceNote(r.price, r.src)) .. (r.cheapest and grey("*") or "")
   end
   lines[#lines + 1] = "재료: " .. table.concat(parts, ", ") .. "  = " .. money(c.cost)
+  if c.qualityUnknown then
+    lines[#lines + 1] = color("e0b54a", "재료 품질 기록 없음 — 가장 싼 품질로 계산해서 이익이 과대평가됐을 수 있습니다. 한 번 제작하면 실제 품질로 바뀝니다.")
+  elseif c.usedCasts and c.usedCasts > 0 then
+    lines[#lines + 1] = grey(string.format("재료는 실제 사용량 기준 (%s회, 지혜 환급 반영)", BreakUpLargeNumbers(c.usedCasts)))
+  end
   parts = {}
   for _, o in ipairs(c.outputs) do
     parts[#parts + 1] = string.format("%s %.2f개 × %s", itemLabel(o.id), o.per, priceNote(o.price, o.src))
   end
   lines[#lines + 1] = "결과: " .. table.concat(parts, ", ") .. "  → 수수료 빼고 " .. money(c.value)
   if c.recorded then
-    lines[#lines + 1] = grey(string.format("내 제작 기록 %s회 기준 (품질·다중 제작·지략 반영)", BreakUpLargeNumbers(c.casts)))
+    lines[#lines + 1] = grey(string.format("결과는 내 제작 기록 %s회 기준 (품질·다중 제작 반영)", BreakUpLargeNumbers(c.casts)))
   else
     lines[#lines + 1] = color("e0b54a", string.format("기록 %d/%d회 — 그때까지는 1품질·기본 수량으로 가정 (실제보다 낮게 나올 수 있음)",
       c.casts, ns.MIN_CRAFT_SAMPLE))
