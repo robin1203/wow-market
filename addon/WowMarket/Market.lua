@@ -218,6 +218,17 @@ local function analyze(id)
     r.state = (perDay and perDay > 0 and perDay < cfg.minDaily) and "slow" or "buy"
   elseif cap == 0 and below > 0 then
     r.state = "stocked" -- cheap enough, but you already hold days' worth
+    -- for reference: the return if you did buy the usual amount (days' worth, holdings ignored)
+    local rq, rc = 0, 0
+    for _, lot in ipairs(L.lots) do
+      if lot[1] > maxBuy or rq >= r.fullCap then break end
+      local n = math.min(lot[2], r.fullCap - rq)
+      rq, rc = rq + n, rc + n * lot[1]
+    end
+    if rq > 0 then
+      r.refAvg = rc / rq
+      r.refRoi = unitValue / r.refAvg - 1
+    end
   else
     r.state = L.total == 0 and "empty" or "none"
   end
@@ -563,7 +574,9 @@ local function rowValues(r)
     v.roi = g(string.format("%.0f%%", r.roi * 100))
   elseif r.state == "stocked" then
     v.qty = grey("0")
-    v.avg = r.min and fmtG(r.min) or ""
+    v.avg = r.refAvg and fmtG(r.refAvg) or (r.min and fmtG(r.min) or "")
+    -- what buying the usual amount would return (blue-grey: you don't need more right now)
+    v.roi = r.refRoi and color("9fb3c8", string.format("%.0f%%", r.refRoi * 100)) or ""
   elseif r.state == "unscanned" then
     v.avg = r.min and grey(fmtG(r.min)) or ""
     v.roi = r.prelim and grey(string.format("%.0f%%", r.prelim * 100)) or ""
@@ -708,6 +721,8 @@ function M.UpdateBuyBox()
       or r.state == "empty" and "지금 매물이 없습니다."
       or r.state == "stocked" and string.format("이미 %s개 보유 — %d일치 %s개를 채웠습니다%s.", BreakUpLargeNumbers(r.held),
         mdb().days, BreakUpLargeNumbers(r.fullCap), r.heldTSM and " (TSM 전체 캐릭터)" or "")
+        .. (r.refRoi and string.format("\n더 산다면: %s개 평균 %s → 순익률 %.0f%% (평소가 %s 기준)",
+          BreakUpLargeNumbers(r.fullCap), fmtG(r.refAvg), r.refRoi * 100, fmtG(r.sellRef)) or "")
       or string.format("지금 최저가 %s가 매수 상한 %s보다 비쌉니다.", fmtG(r.min), fmtG(r.maxBuy)))
   end
   fb.detail:SetText(table.concat(lines, "\n"))
