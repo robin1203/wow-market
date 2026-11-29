@@ -264,13 +264,15 @@ end
 local queue = {}
 local current
 local scanTotal, scanDone = 0, 0
+local noAnswer = {} -- this session: searches that timed out (not an AH item); the 제작 scan skips them
 local scanner = CreateFrame("Frame")
 
 local function scanning() return current ~= nil or #queue > 0 end
 
 local function finishCurrent()
   if current then
-    results[current.id] = analyze(current.id)
+    -- untracked items (recipe reagents like vials) are scanned for prices only, not listed as buys
+    if ((WowMarketData or {}).items or {})[current.id] then results[current.id] = analyze(current.id) end
     scanDone = scanDone + 1
     current = nil
     resort()
@@ -280,6 +282,7 @@ end
 
 local function step()
   if current and current.sentAt and GetTime() - current.sentAt > SCAN_TIMEOUT then
+    noAnswer[current.id] = true
     finishCurrent() -- no answer: keep the old data for this item and move on
   end
   if not current then
@@ -296,7 +299,10 @@ local function step()
   local key = C_AuctionHouse.MakeItemKey(current.id)
   -- the AH ignores searches for items whose key info isn't cached yet; asking caches it
   if not C_AuctionHouse.GetItemKeyInfo(key) then
-    if GetTime() - current.since > SCAN_TIMEOUT then finishCurrent() end -- never cached: skip
+    if GetTime() - current.since > SCAN_TIMEOUT then -- never cached: skip
+      noAnswer[current.id] = true
+      finishCurrent()
+    end
     return
   end
   current.sentAt = GetTime()
@@ -323,11 +329,12 @@ end
 -- use it right away instead of waiting for our own scan to reach that item.
 function M.OnLiveCapture(id)
   if current and current.id == id then return end -- our own search; finishCurrent handles it
-  if not ((WowMarketData or {}).items or {})[id] then return end
-  results[id] = analyze(id)
-  skipped[id] = nil
-  resort()
-  M.Refresh()
+  if ((WowMarketData or {}).items or {})[id] then
+    results[id] = analyze(id)
+    skipped[id] = nil
+    resort()
+  end
+  M.Refresh() -- the 제작 view also uses untracked reagents' prices
 end
 
 -- searched (by anything) this recently: the scan reuses that result instead of asking again
@@ -591,7 +598,7 @@ local function buildRow(parent, i, cols, onSelect)
     fs:SetWordWrap(false)
     row.cells[c.key] = fs
   end
-  row:SetScript("OnClick", function(self) onSelect(self.id) end)
+  row:SetScript("OnClick", function(self) onSelect(self.rid or self.id) end) -- craft rows select by recipe
   row:SetScript("OnEnter", function(self)
     if not self.id then return end
     GameTooltip:SetOwner(self, "ANCHOR_RIGHT")
@@ -1055,9 +1062,169 @@ function M.RefreshSell()
   M.UpdateSellBox()
 end
 
+-- ------------------------------------------------------------------ craft view (제작)
+-- Recipes read from your profession windows whose result is a tracked item (alchemy, cooking …).
+-- Per craft at today's prices: reagent cost vs what comes out (your recorded qualities and
+-- multicraft, after the 5% cut). See Core.lua craftValue.
+local CCOLS = {
+  { key = "name", title = "레시피", x = 34, w = 200, justify = "LEFT" },
+  { key = "casts", title = "기록", x = 238, w = 50, justify = "RIGHT" },
+  { key = "cost", title = "재료비/회", x = 292, w = 80, justify = "RIGHT" },
+  { key = "value", title = "결과/회", x = 376, w = 80, justify = "RIGHT" },
+  { key = "profit", title = "이익/회", x = 460, w = 80, justify = "RIGHT" },
+  { key = "roi", title = "이익률", x = 544, w = 56, justify = "RIGHT" },
+  { key = "perDay", title = "일 판매", x = 604, w = 64, justify = "RIGHT" },
+}
+local crows = {}
+local craftList = {}
+local craftSel
+local coffset = 0
+
+function M.RebuildCraft()
+  wipe(craftList)
+  local db = ns.db()
+  for rid in pairs((db and db.recipes) or {}) do
+    local c = ns.craftValue(rid)
+    if c then
+      c.perDay = ns.tsmValue("DBRegionSoldPerDay", c.main) or (ns.item(c.main) and ns.item(c.main).sd)
+      craftList[#craftList + 1] = c
+    end
+  end
+  table.sort(craftList, function(a, b)
+    if (a.missing == 0) ~= (b.missing == 0) then return a.missing == 0 end
+    return (a.profit or 0) > (b.profit or 0)
+  end)
+end
+
+local function craftRowValues(c)
+  local name = c.name or ("레시피 " .. c.rid)
+  local it = ns.item(c.main)
+  if it and it.r then name = name .. " " .. ns.rankText(it.r) end
+  local v = { name = name }
+  v.casts = c.recorded and BreakUpLargeNumbers(c.casts) or grey(c.casts > 0 and (c.casts .. "/" .. ns.MIN_CRAFT_SAMPLE) or "–")
+  v.cost = fmtG(c.cost)
+  v.value = c.recorded and fmtG(c.value) or grey(fmtG(c.value))
+  if c.missing > 0 then
+    v.profit, v.roi = grey("가격 없음"), ""
+  else
+    local good = c.profit > 0
+    v.profit = color(good and "19c37d" or "e5604f", (good and "+" or "-") .. fmtG(math.abs(c.profit)))
+    v.roi = c.roi and color(good and "19c37d" or "e5604f", string.format("%.0f%%", c.roi * 100)) or ""
+  end
+  if c.perDay and c.perDay > 0 then
+    local n = BreakUpLargeNumbers(math.floor(c.perDay + 0.5))
+    v.perDay = c.perDay < mdb().minDaily and color("e0b54a", n) or n
+  else
+    v.perDay = grey("?")
+  end
+  return v
+end
+
+local function selectedCraft()
+  for _, c in ipairs(craftList) do if c.rid == craftSel then return c end end
+  return nil
+end
+
+function M.SelectCraft(rid)
+  craftSel = rid
+  M.Refresh()
+end
+
+local SRC_TEXT = { ["실시간"] = "", ["수집"] = " 수집", ["TSM"] = " TSM", ["상점"] = " 상점", ["고정"] = " 고정" }
+local function priceNote(p, src)
+  if not p then return color("e5604f", "가격 없음") end
+  return fmtG(p) .. grey(SRC_TEXT[src] or "")
+end
+local function itemLabel(id)
+  local it = ns.item(id)
+  local n = (it and it.n) or C_Item.GetItemNameByID(id) or ("item " .. id)
+  return it and it.r and (n .. " " .. ns.rankText(it.r)) or n
+end
+
+function M.UpdateCraftBox()
+  local cb = frame.craft
+  local c = selectedCraft()
+  if not c then
+    cb.title:SetText(grey(#craftList == 0 and "" or "목록에서 레시피를 고르세요"))
+    cb.detail:SetText("")
+    return
+  end
+  cb.title:SetText(c.name or "")
+  local lines = {}
+  local parts = {}
+  for _, r in ipairs(c.reagents) do
+    parts[#parts + 1] = string.format("%s %s × %s", itemLabel(r.id), (r.per % 1 == 0) and tostring(r.per) or string.format("%.1f", r.per),
+      priceNote(r.price, r.src)) .. (r.cheapest and grey("*") or "")
+  end
+  lines[#lines + 1] = "재료: " .. table.concat(parts, ", ") .. "  = " .. money(c.cost)
+  parts = {}
+  for _, o in ipairs(c.outputs) do
+    parts[#parts + 1] = string.format("%s %.2f개 × %s", itemLabel(o.id), o.per, priceNote(o.price, o.src))
+  end
+  lines[#lines + 1] = "결과: " .. table.concat(parts, ", ") .. "  → 수수료 빼고 " .. money(c.value)
+  if c.recorded then
+    lines[#lines + 1] = grey(string.format("내 제작 기록 %s회 기준 (품질·다중 제작·지략 반영)", BreakUpLargeNumbers(c.casts)))
+  else
+    lines[#lines + 1] = color("e0b54a", string.format("기록 %d/%d회 — 그때까지는 1품질·기본 수량으로 가정 (실제보다 낮게 나올 수 있음)",
+      c.casts, ns.MIN_CRAFT_SAMPLE))
+  end
+  lines[#lines + 1] = grey("* 기록이 없는 재료는 가장 싼 품질로 계산 · 가격 표시 없음=실시간, 수집=시세판 마지막 수집, TSM=TSM 시장가, 상점=상점가")
+  cb.detail:SetText(table.concat(lines, "\n"))
+end
+
+function M.RefreshCraft()
+  M.RebuildCraft()
+  local maxOffset = math.max(0, #craftList - ROWS)
+  if coffset > maxOffset then coffset = maxOffset end
+  local good = 0
+  for _, c in ipairs(craftList) do if c.missing == 0 and c.profit > 0 then good = good + 1 end end
+  for i = 1, ROWS do
+    local row = crows[i]
+    local c = craftList[i + coffset]
+    row.id = c and c.main
+    row.rid = c and c.rid
+    if c then
+      local v = craftRowValues(c)
+      for key, fs in pairs(row.cells) do fs:SetText(v[key] or "") end
+      row.icon:SetTexture(C_Item.GetItemIconByID(c.main))
+      row.sel:SetShown(c.rid == craftSel)
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  frame.summary:SetText(string.format("레시피 %d개 · 이익 나는 것 %d개 %s", #craftList, good,
+    grey(scanning() and string.format("  조회 중 %d / %d", scanDone, math.max(scanTotal, scanDone)) or "")))
+  frame.scanBtn:SetText(scanning() and "조회 중…" or "다시 조회")
+  frame.scanBtn:SetEnabled(not scanning())
+  frame.craftEmpty:SetShown(#craftList == 0)
+  M.UpdateCraftBox()
+end
+
+-- scan every reagent and result of the known recipes that wasn't searched in the last minutes
+local function scanCraftItems()
+  local db = ns.db()
+  local seen, ids = {}, {}
+  for rid in pairs((db and db.recipes) or {}) do
+    for _, id in ipairs(ns.recipeItems(rid)) do
+      if not seen[id] then
+        seen[id] = true
+        -- vendor reagents (vials …) and items the AH never answered for aren't searched: each would
+        -- only wait out the timeout
+        local vendor = not ns.item(id) and ns.tsmValue("VendorBuy", id)
+        if not fresh(id) and not vendor and not noAnswer[id] then ids[#ids + 1] = id end
+      end
+    end
+  end
+  if #ids > 0 then
+    scanTotal, scanDone = #ids + #queue + (current and 1 or 0), 0
+    M.Scan(ids, true)
+  end
+end
+
 function M.Refresh()
   if not frame or not frame:IsShown() then return end
-  if mode == "sell" then M.RefreshSell() else M.RefreshBuy() end
+  if mode == "sell" then M.RefreshSell() elseif mode == "craft" then M.RefreshCraft() else M.RefreshBuy() end
 end
 
 local function scanBagItems()
@@ -1136,14 +1303,16 @@ local function styleModeButtons()
   end
   style(frame.modeBuy, mode == "buy", "사기")
   style(frame.modeSell, mode == "sell", "팔기")
+  style(frame.modeCraft, mode == "craft", "제작")
 end
 
 function M.SetMode(m)
   mode = m
   frame.buyView:SetShown(m == "buy")
   frame.sellView:SetShown(m == "sell")
+  frame.craftView:SetShown(m == "craft")
   styleModeButtons()
-  if m == "sell" then scanBagItems() end
+  if m == "sell" then scanBagItems() elseif m == "craft" then scanCraftItems() end
   M.Refresh()
 end
 
@@ -1209,22 +1378,27 @@ local function buildFrame()
   local cfg = mdb()
   -- shared top bar: 사기 / 팔기, 다시 조회, summary
   frame.modeBuy = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-  frame.modeBuy:SetSize(56, 22)
+  frame.modeBuy:SetSize(48, 22)
   frame.modeBuy:SetPoint("TOPLEFT", 4, -2)
   frame.modeBuy:SetText("사기")
   frame.modeBuy:SetScript("OnClick", function() M.SetMode("buy") end)
   frame.modeSell = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-  frame.modeSell:SetSize(56, 22)
+  frame.modeSell:SetSize(48, 22)
   frame.modeSell:SetPoint("LEFT", frame.modeBuy, "RIGHT", 2, 0)
   frame.modeSell:SetText("팔기")
   frame.modeSell:SetScript("OnClick", function() M.SetMode("sell") end)
+  frame.modeCraft = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+  frame.modeCraft:SetSize(48, 22)
+  frame.modeCraft:SetPoint("LEFT", frame.modeSell, "RIGHT", 2, 0)
+  frame.modeCraft:SetText("제작")
+  frame.modeCraft:SetScript("OnClick", function() M.SetMode("craft") end)
 
   frame.scanBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
-  frame.scanBtn:SetSize(86, 22)
-  frame.scanBtn:SetPoint("LEFT", frame.modeSell, "RIGHT", 10, 0)
+  frame.scanBtn:SetSize(74, 22)
+  frame.scanBtn:SetPoint("LEFT", frame.modeCraft, "RIGHT", 8, 0)
   frame.scanBtn:SetText("다시 조회")
   frame.scanBtn:SetScript("OnClick", function()
-    if mode == "sell" then scanBagItems() else M.ScanAll() end
+    if mode == "sell" then scanBagItems() elseif mode == "craft" then scanCraftItems() else M.ScanAll() end
     M.Refresh()
   end)
 
@@ -1443,12 +1617,28 @@ local function buildFrame()
   sb.detail:SetPoint("TOPLEFT", sb.tiers[1], "BOTTOMLEFT", 0, -8)
   sb.detail:SetPoint("RIGHT", sb, "RIGHT", -250, 0)
 
+  -- ---------------- craft view
+  local cv = CreateFrame("Frame", nil, frame)
+  cv:SetAllPoints()
+  cv:Hide()
+  frame.craftView = cv
+  local cl = buildTable(cv, CCOLS, crows, function(rid) M.SelectCraft(rid) end,
+    function(delta) coffset = math.max(0, coffset - delta * 3) end)
+  frame.craftEmpty = cv:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  frame.craftEmpty:SetPoint("TOP", cl, "TOP", 0, -40)
+  frame.craftEmpty:SetText("연금술(또는 요리) 창을 한 번 열면 레시피를 읽어옵니다")
+  local cb = boxFrame(cv, cl)
+  cb.detail:SetPoint("RIGHT", cb, "RIGHT", -10, 0) -- no controls on the right: use the full width
+  frame.craft = cb
+
   styleModeButtons()
   frame:SetScript("OnShow", function()
     ns.suppressPanel = true
     if WowMarketPanel then WowMarketPanel:Hide() end
     reanalyzeAll()
-    if mode == "sell" then
+    if mode == "craft" then
+      scanCraftItems()
+    elseif mode == "sell" then
       scanBagItems()
     elseif not scanning() and time() - lastScanAt > RESCAN_AFTER then
       M.ScanAll()

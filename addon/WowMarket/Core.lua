@@ -335,6 +335,7 @@ hooksecurefunc(C_TradeSkillUI, "CraftSalvage", function(recipeID, _, itemTargetL
   if not db or db.autoYield == false then return end
   local ok, oreID = pcall(function() return itemTargetLocation and C_Item.GetItemID(itemTargetLocation) end)
   if not ok or not oreID then return end
+  if ns.finishCraft then ns.finishCraft() end -- a crafting batch before this ends here
   if autoRec and autoRec.ore ~= oreID then finishAuto() end
   if not autoRec then
     -- this hook runs before the cast finishes, so the bag still holds the ore it will use
@@ -347,17 +348,238 @@ hooksecurefunc(C_TradeSkillUI, "CraftSalvage", function(recipeID, _, itemTargetL
   autoRec.last = GetTime()
 end)
 
+-- ---- crafting (alchemy, cooking …): recipes read from the profession window + every craft recorded
+-- Recipes: opening a profession window stores each learned recipe whose result is a tracked item
+--   (WowMarketDB.recipes[recipeID] = { name, out = {item per quality}, reagents = {{qty, ids per quality}}, qmin, qmax }).
+-- Records: like prospecting — C_TradeSkillUI.CraftRecipe gives the recipe and the reagents chosen for
+--   one craft, finished casts are counted, TRADE_SKILL_ITEM_CRAFTED_RESULT gives each result (its
+--   quantity already includes multicraft) and resourcefulness refunds.
+--   WowMarketDB.crafts[recipeID] = { casts, out = {[itemID] = units}, used = {[itemID] = units} }.
+--   Crafts made with concentration go to craftsConc instead (they force a better quality, so they
+--   would make normal crafts look better than they are). Crafting orders are not recorded.
+local MIN_CRAFT_SAMPLE = 10
+local craftRec
+local recipesReadAt = 0
+
+local function tracked(id) return ((WowMarketData or {}).items or {})[id] ~= nil end
+
+local function readRecipes()
+  if not db then return 0 end
+  if C_TradeSkillUI.IsTradeSkillReady and not C_TradeSkillUI.IsTradeSkillReady() then return 0 end
+  if C_TradeSkillUI.IsTradeSkillGuild and C_TradeSkillUI.IsTradeSkillGuild() then return 0 end
+  if C_TradeSkillUI.IsTradeSkillLinked and C_TradeSkillUI.IsTradeSkillLinked() then return 0 end
+  local ok, ids = pcall(C_TradeSkillUI.GetAllRecipeIDs)
+  if not ok or type(ids) ~= "table" then return 0 end
+  db.recipes = db.recipes or {}
+  local n = 0
+  for _, rid in ipairs(ids) do
+    local info = C_TradeSkillUI.GetRecipeInfo(rid)
+    if info and info.learned and not info.isSalvageRecipe and not info.isRecraft then
+      local okS, sc = pcall(C_TradeSkillUI.GetRecipeSchematic, rid, false)
+      if okS and sc then
+        local outs = {}
+        if info.qualityItemIDs and #info.qualityItemIDs > 0 then
+          for i, oid in ipairs(info.qualityItemIDs) do outs[i] = oid end
+        elseif sc.outputItemID then
+          outs[1] = sc.outputItemID
+        end
+        local want = false
+        for _, oid in ipairs(outs) do if tracked(oid) then want = true end end
+        if want then
+          local reagents = {}
+          for _, slot in ipairs(sc.reagentSlotSchematics or {}) do
+            if slot.required and slot.reagents and #slot.reagents > 0 then
+              local rids = {}
+              for i, r in ipairs(slot.reagents) do rids[i] = r.itemID end
+              if #rids > 0 then reagents[#reagents + 1] = { qty = slot.quantityRequired or 1, ids = rids } end
+            end
+          end
+          db.recipes[rid] = { name = info.name, out = outs, reagents = reagents, qmin = sc.quantityMin, qmax = sc.quantityMax }
+          n = n + 1
+        end
+      end
+    end
+  end
+  return n
+end
+
+local function onTradeSkillList()
+  if GetTime() - recipesReadAt < 10 then return end
+  recipesReadAt = GetTime()
+  C_Timer.After(1, function()
+    local n = readRecipes()
+    if n > 0 and db and not db.recipesNoticed then
+      db.recipesNoticed = true
+      print(string.format("|cffd9824b[시세판]|r 제작 레시피 %d개를 읽었습니다. 경매장 시세판 탭의 [제작]에서 수익을 볼 수 있습니다.", n))
+    end
+  end)
+end
+
+local function finishCraft()
+  local r = craftRec
+  craftRec = nil
+  if not r or not db or r.casts <= 0 or not next(r.out) then return end
+  local key = r.conc and "craftsConc" or "crafts"
+  db[key] = db[key] or {}
+  local c = db[key][r.recipe] or { casts = 0, out = {}, used = {} }
+  c.casts = c.casts + r.casts
+  local parts = {}
+  for id, n in pairs(r.out) do
+    c.out[id] = (c.out[id] or 0) + n
+    parts[#parts + 1] = string.format("%s %d", itemName(id), n)
+  end
+  for id, n in pairs(r.used) do
+    c.used[id] = (c.used[id] or 0) + math.max(0, n - (r.refund[id] or 0))
+  end
+  db[key][r.recipe] = c
+  table.sort(parts)
+  local rc = db.recipes and db.recipes[r.recipe]
+  print(string.format("|cffd9824b[시세판]|r 제작 기록: %s %d회%s → %s  |cff8b928f(누적 %d회)|r",
+    (rc and rc.name) or ("레시피 " .. r.recipe), r.casts, r.conc and " (집중)" or "", table.concat(parts, ", "), c.casts))
+end
+
+hooksecurefunc(C_TradeSkillUI, "CraftRecipe", function(recipeID, _, craftingReagents, _, orderID, applyConcentration)
+  if not db or db.autoYield == false or not recipeID then return end
+  if orderID then return end -- a crafting order: the customer's reagents, not your cost
+  if autoRec then finishAuto() end
+  local conc = applyConcentration and true or false
+  if craftRec and (craftRec.recipe ~= recipeID or craftRec.conc ~= conc) then finishCraft() end
+  if not craftRec then
+    craftRec = { recipe = recipeID, conc = conc, casts = 0, out = {}, used = {}, refund = {}, ops = {}, per = {}, last = GetTime() }
+  end
+  -- reagents the window put into one craft (quality choice included)
+  local per = {}
+  for _, r in ipairs(craftingReagents or {}) do
+    local id = r.itemID or (r.reagent and r.reagent.itemID)
+    if id and r.quantity and r.quantity > 0 then per[id] = (per[id] or 0) + r.quantity end
+  end
+  craftRec.per = per
+  craftRec.last = GetTime()
+end)
+
+-- per-unit price for crafting maths: fixed price, live lowest, collector's last lowest, TSM market, vendor
+local function unitPrice(id)
+  local p = fixedPrice(id)
+  if p then return p, "고정" end
+  p = liveCost(id, 1)
+  if p then return p, "실시간" end
+  local it = item(id)
+  if it and it.cur and it.cur.min then return it.cur.min, "수집" end
+  p = tsmValue("DBMarket", id)
+  if p then return p, "TSM" end
+  p = tsmValue("VendorBuy", id)
+  if p then return p, "상점" end
+  return nil, nil
+end
+
+-- One craft of a recipe at today's prices.
+--   cost  = reagents you actually used per craft (recorded mix of qualities, refunds taken off);
+--           a slot with no record is priced at its cheapest quality × the amount the recipe asks
+--   value = recorded results per craft (qualities and multicraft as they really came out) × price × 0.95;
+--           with fewer than MIN_CRAFT_SAMPLE crafts recorded: quality 1, average base amount (assumed)
+local function craftValue(rid)
+  local rc = db and db.recipes and db.recipes[rid]
+  if not rc then return nil end
+  local rec = db.crafts and db.crafts[rid]
+  local recorded = rec and rec.casts >= MIN_CRAFT_SAMPLE
+  local res = { rid = rid, name = rc.name, casts = rec and rec.casts or 0, recorded = recorded,
+                reagents = {}, outputs = {}, missing = 0 }
+  local cost = 0
+  for _, slot in ipairs(rc.reagents) do
+    local done = false
+    if recorded then
+      for _, id in ipairs(slot.ids) do
+        local u = rec.used[id]
+        if u and u > 0 then
+          done = true
+          local per = u / rec.casts
+          local p, src = unitPrice(id)
+          if p then cost = cost + per * p else res.missing = res.missing + 1 end
+          res.reagents[#res.reagents + 1] = { id = id, per = per, price = p, src = src }
+        end
+      end
+    end
+    if not done then
+      local best, bid, bsrc
+      for _, id in ipairs(slot.ids) do
+        local p, src = unitPrice(id)
+        if p and (not best or p < best) then best, bid, bsrc = p, id, src end
+      end
+      if best then
+        cost = cost + slot.qty * best
+      else
+        res.missing = res.missing + 1
+      end
+      res.reagents[#res.reagents + 1] = { id = bid or slot.ids[1], per = slot.qty, price = best, src = bsrc, cheapest = true }
+    end
+  end
+  local value = 0
+  if recorded then
+    for id, n in pairs(rec.out) do
+      local per = n / rec.casts
+      local p, src = unitPrice(id)
+      if p then value = value + per * p * (1 - AH_CUT) else res.missing = res.missing + 1 end
+      res.outputs[#res.outputs + 1] = { id = id, per = per, price = p, src = src }
+    end
+    table.sort(res.outputs, function(a, b) return a.per > b.per end)
+  else
+    local id = rc.out[1]
+    local per = ((rc.qmin or 1) + (rc.qmax or rc.qmin or 1)) / 2
+    local p, src = unitPrice(id)
+    if p then value = per * p * (1 - AH_CUT) else res.missing = res.missing + 1 end
+    res.outputs[1] = { id = id, per = per, price = p, src = src }
+  end
+  res.main = res.outputs[1] and res.outputs[1].id or rc.out[1]
+  res.cost, res.value = cost, value
+  res.profit = value - cost
+  res.roi = cost > 0 and (value / cost - 1) or nil
+  return res
+end
+
+-- every item a recipe touches (for scanning)
+local function recipeItems(rid)
+  local rc = db and db.recipes and db.recipes[rid]
+  local t = {}
+  if not rc then return t end
+  for _, id in ipairs(rc.out) do t[#t + 1] = id end
+  for _, slot in ipairs(rc.reagents) do
+    for _, id in ipairs(slot.ids) do t[#t + 1] = id end
+  end
+  return t
+end
+
 -- events feeding the running batch (registered on the main event frame below)
 local function onCraftBegin(spellID)
   if autoRec then autoRec.spell = spellID end
+  if craftRec then craftRec.spell = spellID end
 end
 local function onSpellSucceeded(unit, spellID)
   if autoRec and unit == "player" and spellID and spellID == (autoRec.spell or autoRec.recipeID) then
     autoRec.casts = autoRec.casts + 1
     autoRec.last = GetTime()
   end
+  if craftRec and unit == "player" and spellID and spellID == (craftRec.spell or craftRec.recipe) then
+    craftRec.casts = craftRec.casts + 1
+    for id, q in pairs(craftRec.per) do craftRec.used[id] = (craftRec.used[id] or 0) + q end
+    craftRec.last = GetTime()
+  end
+end
+local function onCraftResultCraft(data)
+  local r = craftRec
+  local id = data.itemID or (data.hyperlink and tonumber(data.hyperlink:match("item:(%d+)")))
+  if id and (data.quantity or 0) > 0 then r.out[id] = (r.out[id] or 0) + data.quantity end
+  local op = data.operationID
+  if data.resourcesReturned and not (op and r.ops[op]) then
+    if op then r.ops[op] = true end
+    for _, ret in pairs(data.resourcesReturned) do
+      local rid = ret.reagent and ret.reagent.itemID
+      if rid then r.refund[rid] = (r.refund[rid] or 0) + (ret.quantity or 0) end
+    end
+  end
+  r.last = GetTime()
 end
 local function onCraftResult(data)
+  if craftRec and type(data) == "table" then return onCraftResultCraft(data) end
   if not autoRec or type(data) ~= "table" then return end
   local id = data.itemID or (data.hyperlink and tonumber(data.hyperlink:match("item:(%d+)")))
   if id and id ~= autoRec.ore and (data.quantity or 0) > 0 then
@@ -385,6 +607,7 @@ end
 
 C_Timer.NewTicker(3, function()
   if autoRec and GetTime() - autoRec.last > AUTO_IDLE then finishAuto() end
+  if craftRec and GetTime() - craftRec.last > AUTO_IDLE then finishCraft() end
 end)
 
 -- current price for a size: live if we have it, else the last hourly snapshot
@@ -804,6 +1027,11 @@ ns.item = item
 ns.evaluate = evaluate
 ns.resolveItem = resolveItem
 ns.processValue = processValue
+ns.finishCraft = finishCraft
+ns.craftValue = craftValue
+ns.recipeItems = recipeItems
+ns.unitPrice = unitPrice
+ns.MIN_CRAFT_SAMPLE = MIN_CRAFT_SAMPLE
 ns.captureCommodity = captureCommodity
 ns.tsmValue = tsmValue
 ns.myCost = myCost
@@ -827,6 +1055,8 @@ ev:RegisterEvent("TRADE_SKILL_CRAFT_BEGIN")
 ev:RegisterEvent("UNIT_SPELLCAST_SUCCEEDED")
 ev:RegisterEvent("BAG_UPDATE_DELAYED")
 ev:RegisterEvent("PLAYER_LOGOUT")
+ev:RegisterEvent("TRADE_SKILL_SHOW")
+ev:RegisterEvent("TRADE_SKILL_LIST_UPDATE")
 ev:SetScript("OnEvent", function(_, event, arg1, _, arg3)
   if event == "ADDON_LOADED" and arg1 == ADDON_NAME then
     WowMarketDB = WowMarketDB or {}
@@ -877,5 +1107,8 @@ ev:SetScript("OnEvent", function(_, event, arg1, _, arg3)
     onBagUpdate()
   elseif event == "PLAYER_LOGOUT" then
     finishAuto() -- don't lose a batch that was still running
+    finishCraft()
+  elseif event == "TRADE_SKILL_LIST_UPDATE" or event == "TRADE_SKILL_SHOW" then
+    onTradeSkillList()
   end
 end)
