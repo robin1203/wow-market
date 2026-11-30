@@ -36,6 +36,8 @@
   const RULES = {
     strongNet: 0.10,     // 적극 매수: 평소가에 되팔아도 수수료 빼고 10% 이상 남는 가격
     targetNet: 0.15,     // 차트의 빨간 선: 평소가에 되팔아 수수료 빼고 15% 남는 매수가
+    swingTrend: 0.05,    // 되팔기 후보: 추세(7일/28일 중앙값)가 ±5% 안 = 평소가가 유지됨
+    swingMinSold: 100,   // 되팔기 후보: 하루 판매 추정이 이보다 적으면 제외 (모르면 통과)
     trendFloor: 0.97,    // 7일/28일 중앙값이 이보다 낮으면 하락 추세로 보고 기준을 낮춤
   };
   const SIG = {
@@ -220,6 +222,29 @@
     };
   }
 
+  // ---------- swing (good for buy-low / resell) ----------
+  // Price that keeps returning to a stable usual level but dips well below it now and then.
+  // margin = buy at a typical dip (14-day 10th percentile), resell at the usual price, after the AH cut.
+  function swingFor(id) {
+    const sg = state.signals?.items?.[id];
+    const band = sg?.bands?.[state.size];
+    if (!band || !band.p10 || !band.med) return null;
+    const margin = (band.med * (1 - AH_CUT)) / band.p10 - 1;
+    const trend = sg.trend ?? null;
+    const steady = trend == null || Math.abs(trend - 1) <= RULES.swingTrend;
+    const sold = sg.sold_day ?? null;
+    const liquid = sold == null || sold >= RULES.swingMinSold;
+    return { margin, low: band.p10, med: band.med, trend, steady, sold, liquid,
+      good: margin >= RULES.targetNet && steady && liquid };
+  }
+  function swingWhy(w) {
+    const parts = [`14일 중 싼 때(하위 10%, ${fmtG(w.low)})에 사서 평소가 ${fmtG(w.med)}에 되팔면 수수료 빼고 ${fmtPct(w.margin)}`];
+    parts.push(w.trend == null ? '추세: 판단 보류 (10일 필요)'
+      : w.steady ? `추세 보합 (${fmtPct(w.trend - 1)}) — 평소가가 유지됨` : `추세 ${fmtPct(w.trend - 1)} — 평소가 자체가 움직이는 중`);
+    if (w.sold != null) parts.push(`하루 판매 추정 ${fmtN(w.sold)}개${w.liquid ? '' : ' — 너무 적음'}`);
+    return parts.join('\n');
+  }
+
   // ---------- TSM import (stays in this browser) ----------
   function loadTSM() {
     try { return JSON.parse(localStorage.getItem('wm.tsm') || 'null'); } catch { return null; }
@@ -293,6 +318,10 @@
       up: (a, b) => (st.get(b.id).chg ?? -Infinity) - (st.get(a.id).chg ?? -Infinity),
       down: (a, b) => (st.get(a.id).chg ?? Infinity) - (st.get(b.id).chg ?? Infinity),
       price: (a, b) => (st.get(b.id).now ?? -1) - (st.get(a.id).now ?? -1),
+      swing: (a, b) => {
+        const A = swingFor(a.id), Bw = swingFor(b.id);
+        return (Bw?.good ? 1 : 0) - (A?.good ? 1 : 0) || (Bw?.margin ?? -Infinity) - (A?.margin ?? -Infinity);
+      },
     }[state.sort];
     if (by) list = [...list].sort(by);
     return { list, st };
@@ -481,6 +510,10 @@
       sub.innerHTML =
         `<span>최저 ${fmtG(s.now)}</span><span>수량 ${fmtN(latestVal(it.id, 'qty'))}</span>` +
         (mine?.buy30 ? `<span class="mine">내 매입 ${fmtG(mine.buy30)}</span>` : '') +
+        (() => {
+          const w = swingFor(it.id);
+          return w?.good ? `<span class="swing" title="${esc(swingWhy(w))}">↕ 되팔기 ${fmtPct(w.margin)}</span>` : '';
+        })() +
         '<span class="hover-t"></span>';
       card.appendChild(sub);
     }
@@ -680,7 +713,11 @@
       box('최저가 / 시장가', `${fmtG(L('min'))} / ${fmtG(L('mv'))}`, '시장가 = 가장 싼 15~30% 물량의 평균'),
       box('500 / 1천 / 5천개 평균', `${fmtG(L('p500'))} / ${fmtG(L('p1000'))} / ${fmtG(L('p5000'))}`, '싼 것부터 그 수량만큼 살 때의 평균 단가'),
       box(`${range.label} 최저 / 최고`, `${fmtG(lo)} / ${fmtG(hi)}`),
-      box('수량 / 매물', `${fmtN(L('qty'))} / ${fmtN(L('n'))}`),
+      ...(() => {
+        const w = swingFor(it.id);
+        return w ? [box('싼 때 사서 되팔면', `<span class="${w.good ? 'c-buy' : ''}">${fmtPct(w.margin)}${w.good ? ' ↕' : ''}</span>`, swingWhy(w))] : [];
+      })(),
+      box('수량 / 매물',`${fmtN(L('qty'))} / ${fmtN(L('n'))}`),
       box('최저가 +5% 이내', fmtN(L('w5')), '최저가 근처에 쌓인 물량 (벽)'),
       box('하루 판매 추정', perDay == null ? '수집 중' : `${fmtN(perDay)}개 이상`, '스냅샷 사이에 사라진 싼 매물로 추정한 하한값'),
       ...(mine ? [

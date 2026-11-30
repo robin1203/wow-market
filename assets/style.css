@@ -227,6 +227,7 @@ main { padding: 16px 24px 48px; max-width: 1600px; margin: 0 auto; }
 .chg.flat { color: var(--muted); }
 .c-sub { font-size: 12px; color: var(--muted); display: flex; gap: 12px; flex-wrap: wrap; font-variant-numeric: tabular-nums; }
 .c-sub .hover-t { margin-left: auto; color: var(--faint); }
+.c-sub .swing { color: var(--s-strong); cursor: help; }
 .c-chart { height: 92px; margin-top: 6px; }
 .nodata { height: 92px; display: grid; place-items: center; color: var(--faint); font-size: 12px; }
 .empty { text-align: center; color: var(--muted); padding: 60px 0; }
