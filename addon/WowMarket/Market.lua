@@ -226,6 +226,7 @@ local function analyze(id)
       rq, rc = rq + n, rc + n * lot[1]
     end
     if rq > 0 then
+      r.refQty = rq
       r.refAvg = rc / rq
       r.refRoi = unitValue / r.refAvg - 1
     end
@@ -237,6 +238,12 @@ end
 
 local STATE_RANK = { buy = 0, slow = 1, stocked = 2, unscanned = 3, none = 4, empty = 5, nobase = 6 }
 local function buyable(r) return r and (r.state == "buy" or r.state == "slow") end
+-- can be bought by hand: also "재고 충분" (cheap enough, you just already hold days' worth)
+local function purchasable(r) return buyable(r) or (r and r.state == "stocked" and r.refQty) end
+local function suggestedQty(r)
+  if buyable(r) then return r.qty end
+  if purchasable(r) then return r.refQty end
+end
 local function category(id)
   local it = ((WowMarketData or {}).items or {})[id]
   return it and it.c
@@ -454,7 +461,7 @@ end
 function M.StartPurchase()
   local r = selected and results[selected]
   local qty = frame and tonumber(frame.qtyBox:GetText())
-  if not buyable(r) or not qty or qty < 1 then return end
+  if not purchasable(r) or not qty or qty < 1 then return end
   if pending then return end
   pending = { id = r.id, qty = qty, expectedUnit = r.avg, maxBuy = r.maxBuy, base = (inventoryCount(r.id)) }
   C_AuctionHouse.StartCommoditiesPurchase(r.id, qty)
@@ -627,7 +634,8 @@ function M.Select(id)
   selected = id
   local r = id and results[id]
   if frame and r then
-    frame.qtyBox:SetText(buyable(r) and tostring(r.qty) or "")
+    local sq = suggestedQty(r)
+    frame.qtyBox:SetText(sq and tostring(sq) or "")
   end
   -- not scanned (skipped, or the scan never got to it): look it up now, ahead of the queue
   if r and r.state == "unscanned" and not (current and current.id == id) then
@@ -673,7 +681,11 @@ function M.UpdateBuyBox()
   fb.title:SetText(r.name .. (r.rank and (" " .. ns.rankText(r.rank)) or "") .. (r.prov and ("  " .. color("b28cff", "TSM 임시 기준")) or ""))
   local qty = tonumber(frame.qtyBox:GetText())
   local lines = {}
-  if buyable(r) and qty and qty > 0 then
+  if purchasable(r) and qty and qty > 0 then
+    if r.state == "stocked" then
+      lines[#lines + 1] = color("9fb3c8", string.format("재고 충분: 이미 %s개 보유%s — %d일치 %s개를 채웠습니다. 더 사면 팔리는 데 그만큼 더 걸립니다.",
+        BreakUpLargeNumbers(r.held), r.heldTSM and " (TSM 전체 캐릭터)" or "", mdb().days, BreakUpLargeNumbers(r.fullCap)))
+    end
     local total = costFor(r.id, qty)
     if total then
       local avg = total / qty
@@ -688,7 +700,7 @@ function M.UpdateBuyBox()
       fb.button:Disable()
     end
     local notes = {}
-    if r.held and r.held > 0 then
+    if r.held and r.held > 0 and r.state ~= "stocked" then
       notes[#notes + 1] = string.format("보유 %s개%s 제외 (%d일치 %s개 중)", BreakUpLargeNumbers(r.held),
         r.heldTSM and " (TSM 전체 캐릭터)" or "", mdb().days, BreakUpLargeNumbers(r.fullCap))
     end

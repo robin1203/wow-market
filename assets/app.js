@@ -35,6 +35,7 @@
   // signal rules (see README "매수 신호")
   const RULES = {
     strongNet: 0.10,     // 적극 매수: 평소가에 되팔아도 수수료 빼고 10% 이상 남는 가격
+    targetNet: 0.15,     // 차트의 빨간 선: 평소가에 되팔아 수수료 빼고 15% 남는 매수가
     trendFloor: 0.97,    // 7일/28일 중앙값이 이보다 낮으면 하락 추세로 보고 기준을 낮춤
   };
   const SIG = {
@@ -556,6 +557,25 @@
     ];
   }
 
+  // Buy price that nets RULES.targetNet after the AH cut when resold at the usual price.
+  // Usual price = the 14-day median for the chosen size; until that exists (first 2 days),
+  // the median of the drawn series stands in.
+  function targetLine(id, ss) {
+    const band = state.signals?.items?.[id]?.bands?.[state.size];
+    let med = band?.med, provisional = false;
+    if (med == null) {
+      const v = ss.data.filter((x) => x != null).sort((a, b) => a - b);
+      if (!v.length) return null;
+      med = v[Math.floor((v.length - 1) / 2)];
+      provisional = true;
+    }
+    return { price: (med * (1 - AH_CUT)) / (1 + RULES.targetNet), med, provisional };
+  }
+  function targetSeries(big, tg) {
+    return { label: `${Math.round(RULES.targetNet * 100)}% 이익 매수가${tg.provisional ? ' (임시)' : ''}`,
+      stroke: css('--s-high'), width: big ? 1.2 : 1, points: { show: false }, value: (u, v) => fmtG(v) };
+  }
+
   function drawCardChart(card) {
     const id = +card.dataset.id;
     const s = state.series.get(id);
@@ -566,6 +586,13 @@
     const daily = RANGES.find((r) => r.key === state.range).src === 'daily';
     const ss = sizeSeries(s);
     const restore = nowEl ? nowEl.textContent : '';
+    const series = seriesOpts(false, ss.key);
+    const data = [s.t, s.min, ss.data];
+    const tg = targetLine(id, ss);
+    if (tg) {
+      series.push(targetSeries(false, tg));
+      data.push(s.t.map(() => tg.price));
+    }
     const u = new uPlot({
       width: box.clientWidth, height: 84,
       padding: [4, 2, 2, 2],
@@ -575,7 +602,7 @@
       scales: { x: { time: true } },
       axes: [{ show: false }, { show: false }],
       plugins: [eventsPlugin(false)],
-      series: seriesOpts(false, ss.key),
+      series,
       hooks: {
         setCursor: [(u) => {
           const i = u.cursor.idx;
@@ -586,7 +613,7 @@
           subT.textContent = daily ? `${fmtDate(s.t[i])} 평균` : fmtTime(s.t[i]);
         }],
       },
-    }, [s.t, s.min, ss.data], box);
+    }, data, box);
     charts.set(card, u);
   }
 
@@ -684,6 +711,11 @@
       data.push(flat(sig.buy));
       series.push({ label: '평소가', stroke: css('--faint'), width: 1, dash: [2, 4], value: (u, v) => fmtG(v), points: { show: false } });
       data.push(flat(sig.band.med));
+    }
+    const tg = targetLine(it.id, ss);
+    if (tg) {
+      series.push(targetSeries(true, tg));
+      data.push(flat(tg.price));
     }
     if (mine?.buy30) {
       series.push({ label: '내 매입(30일)', stroke: css('--mine'), width: 1.2, dash: [8, 3], value: (u, v) => fmtG(v), points: { show: false } });
