@@ -327,10 +327,13 @@
   function seasonFor(it, usual) {
     const S = seasonRatios();
     if (!S || usual == null) return null;
+    // Your own trades: the price you actually traded at in the first weeks of last season (a ratio on
+    // today's price would double-count a rise since November). Otherwise: today's usual × category ratio.
     const o = S.own[it.id];
-    const r = o ? o.r : S.cat[it.category] ?? S.all;
+    if (o) return { r: o.peak / usual, top: o.peak, own: o, from: '내 거래' };
+    const r = S.cat[it.category] ?? S.all;
     if (r == null) return null;
-    return { r, top: usual * r, own: o || null, from: o ? '내 거래' : S.cat[it.category] != null ? `${it.category} 평균` : '전체 평균' };
+    return { r, top: usual * r, own: null, from: S.cat[it.category] != null ? `${it.category} 평균 배수` : '전체 평균 배수' };
   }
 
   // ---------- rendering helpers ----------
@@ -735,11 +738,14 @@
     const box = (k, v, tip) => `<div${tip ? ` title="${esc(tip)}"` : ''}><small>${k}${tip ? ' ⓘ' : ''}</small><b>${v}</b></div>`;
     const usualTg = s ? targetLine(it.id, sizeSeries(s)) : null;
     const season = seasonFor(it, sig.band?.med ?? usualTg?.med);
-    const seasonTip = season && [
-      `지난 ${SEASON_REF.label} 시작 6주(8/20~9/30) 거래가 ÷ 11월 거래가 = ×${season.r.toFixed(2)} (${season.from})`,
-      season.own ? `내 거래: 시즌 초 ${fmtG(season.own.peak)} → 11월 ${fmtG(season.own.base)}` : '이 품목은 두 기간 거래가 없어 분류 평균을 씀',
-      `지금 평소가 ${fmtG(season.top / season.r)} × ${season.r.toFixed(2)}. 지난 시즌이 반복된다는 가정의 대략치입니다.`,
-    ].join('\n');
+    const seasonTip = season && (season.own ? [
+      `지난 ${SEASON_REF.label} 시작 6주(8/20~9/30)에 내가 거래한 평균가 ${fmtG(season.own.peak)}`,
+      `(11월 ${fmtG(season.own.base)} · 지금 평소가 ${fmtG(season.top / season.r)}의 ×${season.r.toFixed(2)})`,
+      '지난 시즌이 반복된다는 가정의 대략치입니다.',
+    ] : [
+      `이 품목은 지난 시즌 거래가 없어 ${season.from}를 씀: 지금 평소가 ${fmtG(season.top / season.r)} × ${season.r.toFixed(2)}`,
+      '(배수 = 같은 분류 품목들의 시즌 초 거래가 ÷ 11월 거래가). 지난 시즌이 반복된다는 가정의 대략치입니다.',
+    ]).join('\n');
 
     // buy guide block
     let guide = '';
@@ -774,7 +780,7 @@
       box('최저가 +5% 이내', fmtN(L('w5')), '최저가 근처에 쌓인 물량 (벽)'),
       box('하루 판매 추정', perDay == null ? '수집 중' : `${fmtN(perDay)}개 이상`, '스냅샷 사이에 사라진 싼 매물로 추정한 하한값'),
       ...(season ? [box('시즌 시작 예상 상단',
-        season.r < 1.05 ? `<span class="muted">지난 시즌엔 안 오름 (×${season.r.toFixed(2)})</span>`
+        season.r < 1.05 ? `<span class="muted">${season.own ? `이미 지난 시즌 초(${fmtG(season.top)}) 이상` : `지난 시즌엔 안 오름 (×${season.r.toFixed(2)})`}</span>`
           : `<span class="c-season">~${fmtG(season.top)}</span> <small>×${season.r.toFixed(1)}</small>`, seasonTip)] : []),
       ...(mine ? [
         box('내 매입 (30일)', mine.buy30 ? `${fmtG(mine.buy30)} · ${fmtN(mine.b30q)}개` : '없음', 'TSM 기록, 경매장 구매만'),

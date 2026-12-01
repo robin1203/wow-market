@@ -56,6 +56,10 @@ local fmtG, color, grey = ns.fmtG, ns.color, ns.grey
 local function money(c)
   return c and GetMoneyString(math.floor(c + 0.5), true) or "–"
 end
+-- totals in whole gold ("33,910g"): silver and copper are noise at these sizes
+local function gold(c)
+  return c and (BreakUpLargeNumbers(math.floor(c / 10000 + 0.5)) .. "g") or "–"
+end
 
 -- ------------------------------------------------------------------ what you already hold
 -- The buy cap is "days of stock you can sell", so units you already own count against it.
@@ -784,15 +788,13 @@ end
 --               the usual cheap end = 14-day p25)
 --               — in a clear downtrend only the break-even (waiting may not bring it back)
 local SCOLS = {
-  { key = "name", title = "품목", x = 34, w = 150, justify = "LEFT" },
-  { key = "count", title = "보유", x = 188, w = 54, justify = "RIGHT" },
-  { key = "min", title = "지금 최저가", x = 246, w = 72, justify = "RIGHT" },
-  { key = "wall", title = "+5% 안 물량", x = 322, w = 66, justify = "RIGHT" },
-  { key = "suggest", title = "추천가", x = 392, w = 68, justify = "RIGHT" },
-  { key = "floor", title = "하한", x = 464, w = 62, justify = "RIGHT" },
-  { key = "myBuy", title = "내 매입가", x = 530, w = 66, justify = "RIGHT" },
-  { key = "profit", title = "예상 이익", x = 600, w = 86, justify = "RIGHT" },
-  { key = "state", title = "판단", x = 692, w = 58, justify = "LEFT" },
+  -- kept to what decides a listing; the lowest price, the wall and the floor are in the box below
+  { key = "name", title = "품목", x = 34, w = 230, justify = "LEFT" },
+  { key = "count", title = "보유", x = 268, w = 70, justify = "RIGHT" },
+  { key = "suggest", title = "추천가", x = 350, w = 84, justify = "RIGHT" },
+  { key = "myBuy", title = "내 매입가", x = 446, w = 84, justify = "RIGHT" },
+  { key = "profit", title = "예상 이익", x = 542, w = 100, justify = "RIGHT" },
+  { key = "state", title = "판단", x = 660, w = 90, justify = "LEFT" },
 }
 local DURATION_TEXT = { [1] = "12시간", [2] = "24시간", [3] = "48시간" }
 local SSTATE_RANK = { process = 0, good = 1, sell = 2, hold = 3, unscanned = 4, nobase = 5 }
@@ -979,7 +981,7 @@ local function sellRowValues(s)
     -- "*" = not the cost of what you hold, but the average of all recorded purchases
     myBuy = s.myBuy and (color("b28cff", fmtG(s.myBuy)) .. (s.myBuySmart and "" or grey("*"))) or grey("–"),
     profit = s.profit and color(s.profit >= 0 and "19c37d" or "e5604f",
-      (s.profit >= 0 and "+" or "-") .. fmtG(math.abs(s.profit))) or grey("–"),
+      (s.profit >= 0 and "+" or "-") .. gold(math.abs(s.profit))) or grey("–"),
   }
 end
 
@@ -1049,52 +1051,52 @@ function M.UpdateSellBox()
     lines[1] = grey(s.state == "unscanned" and "아직 조회 전입니다. [다시 조회]를 누르세요." or "판매 기준이 없습니다 (기록·TSM 데이터 없음).")
     sb.button:SetEnabled(s.state == "nobase" and not posting)
   else
-    if not s.tiers or #s.tiers == 0 then lines[#lines + 1] = "지금 매물이 없습니다" end
-    lines[#lines + 1] = grey(string.format("평소가 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
+    -- reference prices in one line; the season guess (Season.lua, from your last-season trades)
+    -- is appended only when last season actually rose
+    local ref = grey(string.format("평소 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
       (s.floor and s.floor > 0) and fmtG(s.floor) or "–"))
-      .. (s.alreadyLowest and color("19c37d", " · 내 매물이 이미 최저가") or "")
-    -- rough guess from your last-season trades (Season.lua, made by scripts/season_ref.py)
     local S = WowMarketSeason
     local se = S and S.items and S.items[s.id]
-    if se and s.usual then
-      local src = se[2] == 1 and "내 거래" or se[2] == 2 and "같은 분류 평균" or "전체 평균"
-      lines[#lines + 1] = se[1] >= 1.05
-        and color("5fa8e8", string.format("시즌 시작 예상 상단 ~%s", fmtG(s.usual * se[1])))
-          .. grey(string.format(" (평소가 × %.2f, 지난 %s %s 기준 · 대략치)", se[1], S.label or "시즌", src))
-        or grey(string.format("지난 %s 시작 땐 거의 안 올랐음 (× %.2f, %s 기준)", S.label or "시즌", se[1], src))
+    -- your own trades: the price you actually got early last season; otherwise usual × category ratio
+    local top = se and (se[3] or (s.usual and s.usual * se[1]))
+    if top and s.usual and top >= s.usual * 1.05 then
+      ref = ref .. grey(" · ") .. color("5fa8e8", string.format("시즌 예상 ~%s", fmtG(top)))
+        .. grey(se[3] and " (지난 시즌 초 내 거래가)" or string.format(" (×%.1f 분류 평균)", se[1]))
+    elseif se and se[3] then
+      ref = ref .. grey(string.format(" · 이미 지난 시즌 초(%s) 이상", fmtG(se[3])))
     end
+    if s.alreadyLowest then ref = ref .. color("19c37d", " · 내 매물이 최저가") end
+    if not s.tiers or #s.tiers == 0 then ref = "지금 매물 없음 · " .. ref end
+    lines[#lines + 1] = ref
     if s.pv and s.sellNet then
       -- the per-level table sits in the box's right column (sb.proc); the verdict goes here
       local v = s.procVerdict
-      lines[#lines + 1] = v == "always" and color("d9824b", string.format("감정하세요: 광석이 높을 때(%s) 팔아도 감정이 낫습니다 (지금 팔 때보다 약 %s 더)",
-          fmtG(s.sellLine), money((s.pv - s.sellNet) * s.count)))
-        or v == "nowOnly" and color("e0b54a", string.format("지금 처분하면 감정이 낫고, 기다릴 수 있으면 광석을 %s 이상에 파는 게 더 낫습니다", fmtG(s.sellLine)))
-        or v == "highOnly" and grey("지금은 광석으로 파세요. 보석이 비쌀 때는 감정이 유리해집니다")
-        or grey("광석으로 파세요. 어느 가격대에서도 감정이 낫지 않습니다")
+      lines[#lines + 1] = v == "always" and color("d9824b", string.format("감정하세요 — 광석이 높을 때 팔아도 감정이 낫습니다 (지금 팔 때보다 +%s)",
+          gold((s.pv - s.sellNet) * s.count)))
+        or v == "nowOnly" and color("e0b54a", string.format("지금 처분하면 감정, 기다릴 수 있으면 광석을 %s 이상에", fmtG(s.sellLine)))
+        or grey("광석으로 파는 게 낫습니다")
     end
     sb.button:SetEnabled(not posting)
   end
   local price = parseGold(frame.priceBox:GetText())
   local qty = tonumber(frame.sqtyBox:GetText())
   if price and qty and qty > 0 then
+    -- the result first (what you get, what you make); other lines only as warnings
     local net = qty * price * (1 - ns.AH_CUT)
-    local l = "팔리면 " .. money(net) .. grey(" (수수료 5% 제외)")
+    local l = "팔리면 " .. gold(net)
     if s.myBuy then
-      local p = net - qty * s.myBuy
-      l = l .. (s.myBuySmart and "  보유분 매입가 대비 " or "  전체 구매 평균 대비 ")
-        .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p))
+      local pr = net - qty * s.myBuy
+      l = l .. "  ·  이익 " .. color(pr >= 0 and "19c37d" or "e5604f", (pr >= 0 and "+" or "-") .. gold(math.abs(pr))
           .. string.format(" (%+.0f%%)", (price * (1 - ns.AH_CUT) / s.myBuy - 1) * 100))
+        .. (s.myBuySmart and "" or grey(" (전체 구매 평균 기준)"))
     end
-    lines[#lines + 1] = l
+    table.insert(lines, 1, l)
     if s.perDay and s.perDay > 0 then
-      local share = mdb().share
-      local d = qty / (s.perDay * share / 100)
-      local t = string.format("지역 하루 %s개 · 점유 %d%%면 다 팔리는 데 약 %.1f일",
-        BreakUpLargeNumbers(math.floor(s.perDay + 0.5)), share, d)
-      lines[#lines + 1] = d > 7 and color("e0b54a", t .. " — 나눠 올리기를 권합니다") or grey(t)
+      local d = qty / (s.perDay * mdb().share / 100)
+      if d > 7 then
+        lines[#lines + 1] = color("e0b54a", string.format("다 팔리는 데 약 %.0f일 — 나눠 올리기를 권합니다", d))
+      end
     end
-    local dep = C_AuctionHouse.CalculateCommodityDeposit(s.id, mdb().duration, qty)
-    lines[#lines + 1] = grey("보증금 " .. money(dep or 0) .. " (팔리면 돌려받고 취소·만료되면 잃음)")
     if s.floor and price < s.floor then
       lines[#lines + 1] = color("e5604f", "하한보다 낮은 가격" .. ((s.breakeven and price < s.breakeven) and " — 손해 매도입니다" or ""))
     end
@@ -1140,7 +1142,7 @@ function M.RefreshSell()
       row:Hide()
     end
   end
-  frame.summary:SetText(string.format("가방의 추적 품목 %d개 · 추천가 기준 %s %s", #sellList, money(total),
+  frame.summary:SetText(string.format("가방의 추적 품목 %d개 · 추천가 기준 %s %s", #sellList, gold(total),
     grey(scanning() and string.format("  조회 중 %d / %d", scanDone, math.max(scanTotal, scanDone)) or "")))
   frame.scanBtn:SetText(scanning() and "조회 중…" or "다시 조회")
   frame.scanBtn:SetEnabled(not scanning())
