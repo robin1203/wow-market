@@ -318,6 +318,8 @@
       up: (a, b) => (st.get(b.id).chg ?? -Infinity) - (st.get(a.id).chg ?? -Infinity),
       down: (a, b) => (st.get(a.id).chg ?? Infinity) - (st.get(b.id).chg ?? Infinity),
       price: (a, b) => (st.get(b.id).now ?? -1) - (st.get(a.id).now ?? -1),
+      // buy now at the chosen size's price, resell at the usual price (after the AH cut)
+      roi: (a, b) => (st.get(b.id).sig.resell ?? -Infinity) - (st.get(a.id).sig.resell ?? -Infinity),
       swing: (a, b) => {
         const A = swingFor(a.id), Bw = swingFor(b.id);
         return (Bw?.good ? 1 : 0) - (A?.good ? 1 : 0) || (Bw?.margin ?? -Infinity) - (A?.margin ?? -Infinity);

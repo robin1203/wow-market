@@ -784,14 +784,15 @@ end
 --               the usual cheap end = 14-day p25)
 --               — in a clear downtrend only the break-even (waiting may not bring it back)
 local SCOLS = {
-  { key = "name", title = "품목", x = 34, w = 190, justify = "LEFT" },
-  { key = "count", title = "보유", x = 228, w = 62, justify = "RIGHT" },
-  { key = "min", title = "지금 최저가", x = 294, w = 80, justify = "RIGHT" },
-  { key = "wall", title = "+5% 안 물량", x = 378, w = 76, justify = "RIGHT" },
-  { key = "suggest", title = "추천가", x = 458, w = 74, justify = "RIGHT" },
-  { key = "floor", title = "하한", x = 536, w = 70, justify = "RIGHT" },
-  { key = "myBuy", title = "내 매입가", x = 610, w = 72, justify = "RIGHT" },
-  { key = "state", title = "판단", x = 690, w = 60, justify = "LEFT" },
+  { key = "name", title = "품목", x = 34, w = 150, justify = "LEFT" },
+  { key = "count", title = "보유", x = 188, w = 54, justify = "RIGHT" },
+  { key = "min", title = "지금 최저가", x = 246, w = 72, justify = "RIGHT" },
+  { key = "wall", title = "+5% 안 물량", x = 322, w = 66, justify = "RIGHT" },
+  { key = "suggest", title = "추천가", x = 392, w = 68, justify = "RIGHT" },
+  { key = "floor", title = "하한", x = 464, w = 62, justify = "RIGHT" },
+  { key = "myBuy", title = "내 매입가", x = 530, w = 66, justify = "RIGHT" },
+  { key = "profit", title = "예상 이익", x = 600, w = 86, justify = "RIGHT" },
+  { key = "state", title = "판단", x = 692, w = 58, justify = "LEFT" },
 }
 local DURATION_TEXT = { [1] = "12시간", [2] = "24시간", [3] = "48시간" }
 local SSTATE_RANK = { process = 0, good = 1, sell = 2, hold = 3, unscanned = 4, nobase = 5 }
@@ -904,6 +905,11 @@ local function sellAnalyze(id, b)
     s.state, s.suggest = "sell", target
   end
   s.value = s.count * s.suggest
+  -- selling everything you hold at the suggested price, against what it cost you
+  if s.myBuy and s.myBuy > 0 then
+    s.profit = s.count * (s.suggest * (1 - ns.AH_CUT) - s.myBuy)
+    s.profitRoi = s.suggest * (1 - ns.AH_CUT) / s.myBuy - 1
+  end
 
   -- Selling the ore now vs prospecting it and selling what comes out.
   -- Compare what actually reaches you per unit: the listing price after the 5% cut against the
@@ -947,6 +953,8 @@ local function sellRowValues(s)
     floor = (s.floor and s.floor > 0) and fmtG(s.floor) or grey("–"),
     -- "*" = not the cost of what you hold, but the average of all recorded purchases
     myBuy = s.myBuy and (color("b28cff", fmtG(s.myBuy)) .. (s.myBuySmart and "" or grey("*"))) or grey("–"),
+    profit = s.profit and color(s.profit >= 0 and "19c37d" or "e5604f",
+      (s.profit >= 0 and "+" or "-") .. fmtG(math.abs(s.profit))) or grey("–"),
   }
 end
 
@@ -1039,7 +1047,8 @@ function M.UpdateSellBox()
     if s.myBuy then
       local p = net - qty * s.myBuy
       l = l .. (s.myBuySmart and "  보유분 매입가 대비 " or "  전체 구매 평균 대비 ")
-        .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p)))
+        .. color(p >= 0 and "19c37d" or "e5604f", (p >= 0 and "+" or "-") .. money(math.abs(p))
+          .. string.format(" (%+.0f%%)", (price * (1 - ns.AH_CUT) / s.myBuy - 1) * 100))
     end
     lines[#lines + 1] = l
     if s.perDay and s.perDay > 0 then
