@@ -21,6 +21,7 @@
   --s-sell: #ff8a5b;
   --s-na: #5d6562;
   --mine: #b28cff;
+  --season: #5fa8e8;
   --radius: 6px;
   color-scheme: dark;
 }
@@ -48,6 +49,7 @@
     --s-sell: #e0642f;
     --s-na: #9aa0a2;
     --mine: #7b52d6;
+    --season: #2f78c4;
     color-scheme: light;
   }
 }
@@ -184,6 +186,8 @@ main { padding: 16px 24px 48px; max-width: 1600px; margin: 0 auto; }
 .card.sigc-strong { border-color: color-mix(in srgb, var(--s-strong) 55%, var(--line)); }
 .c-strong { color: var(--s-strong); }
 .c-buy { color: var(--s-buy); }
+.c-season { color: var(--season); }
+.dlg-stats .muted, #dlgStats .muted { color: var(--muted); font-weight: 400; }
 .c-high { color: var(--s-high); }
 
 .gauge { position: relative; height: 8px; border-radius: 4px; overflow: visible; margin: 8px 0 4px; background: var(--panel-2); }

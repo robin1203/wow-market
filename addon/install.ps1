@@ -44,9 +44,10 @@ $addons = Join-Path $WowDir "Interface\AddOns"
 if (-not (Test-Path $addons)) { throw "AddOns 폴더가 없습니다: $addons" }
 $dest = Join-Path $addons "WowMarket"
 New-Item -ItemType Directory -Force -Path $dest | Out-Null
-# every addon file except Data.lua (that one comes from update-data.ps1)
+# every addon file except Data.lua (that one comes from update-data.ps1) and Season.lua once it
+# exists (scripts/season_ref.py writes it from your own TSM trades)
 Get-ChildItem -Path (Join-Path $PSScriptRoot "WowMarket") -File |
-  Where-Object { $_.Name -ne "Data.lua" } |
+  Where-Object { $_.Name -ne "Data.lua" -and -not ($_.Name -eq "Season.lua" -and (Test-Path (Join-Path $dest "Season.lua"))) } |
   ForEach-Object { Copy-Item -Path $_.FullName -Destination $dest -Force }
 if (-not (Test-Path (Join-Path $dest "Data.lua"))) {
   Copy-Item -Path (Join-Path $PSScriptRoot "WowMarket\Data.lua") -Destination $dest

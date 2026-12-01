@@ -267,14 +267,18 @@ local function fixedPrice(id)
 end
 
 -- sell value (after the 5% cut) of what one ore turns into, priced at the current lowest listing
--- (or the fixed price for by-products like 어스름장막 돌)
-local function processValue(oreID)
+-- (or the fixed price for by-products like 어스름장막 돌).
+-- bandIdx: price the outputs at a 14-day band point instead (3 = usual/median, 4 = high/p75);
+-- outputs without a band fall back to the current price.
+local function processValue(oreID, bandIdx)
   local y = combinedYield(oreID)
   if not y or y.ore < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
   local v, missing = 0, 0
   for gid, n in pairs(y.out) do
     local it = item(gid)
-    local p = fixedPrice(gid) or liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
+    local band = bandIdx and it and it.b and it.b.min
+    local p = fixedPrice(gid) or (band and band[bandIdx])
+      or liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
     if p then v = v + (n / y.ore) * p else missing = missing + 1 end
   end
   return math.floor(v * (1 - AH_CUT) + 0.5), y.ore, missing

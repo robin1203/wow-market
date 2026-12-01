@@ -7,5 +7,6 @@
 
 Data.lua
 Yields.lua
+Season.lua
 Core.lua
 Market.lua

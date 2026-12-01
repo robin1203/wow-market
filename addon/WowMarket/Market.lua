@@ -915,14 +915,37 @@ local function sellAnalyze(id, b)
   -- Compare what actually reaches you per unit: the listing price after the 5% cut against the
   -- processing value (gem prices × yields, already after the cut). Prospecting wins only with a
   -- small margin to spare, because it takes time and the gems still have to sell.
+  -- Also compared like for like at the usual and the high (판매 적기) level: ore at its 14-day median / p75
+  -- against the gems at theirs, so "prospect" vs "wait and sell the ore high" can be told apart.
   local pv = mdb().process and ns.processValue(id) or nil
   if pv then
     s.pv = pv
     s.sellNet = math.min(target, s.suggest) * (1 - ns.AH_CUT) -- what selling right now would bring
     s.procGain = pv / s.sellNet - 1
-    if s.procGain > PROCESS_MARGIN then
+    s.pvUsual = ns.processValue(id, 3)
+    s.pvHigh = ns.processValue(id, 4)
+    s.oreUsualNet = s.usual * (1 - ns.AH_CUT)
+    s.oreHighNet = s.sellLine * (1 - ns.AH_CUT)
+    local nowWin = s.procGain > PROCESS_MARGIN
+    local highWin = s.pvHigh and s.pvHigh >= s.oreHighNet * (1 - PROCESS_MARGIN) -- still as good when the ore is high
+    if nowWin and highWin then
+      s.procVerdict = "always"
+    elseif nowWin then
+      s.procVerdict = "nowOnly"   -- beats selling now, but waiting for a high ore price beats it
+    elseif s.pvHigh and s.pvHigh > s.oreHighNet * (1 + PROCESS_MARGIN) then
+      s.procVerdict = "highOnly"
+    else
+      s.procVerdict = "never"
+    end
+    -- "감정 유리" only when it also beats waiting for a high ore price; otherwise the row keeps its
+    -- sell/hold verdict and the yellow "감정?" tag says prospecting beats selling right now
+    if s.procVerdict == "always" then
       s.state = "process"
       s.value = s.count * pv / (1 - ns.AH_CUT) -- sort by comparable gross value
+      if s.myBuy and s.myBuy > 0 then
+        s.profit = s.count * (pv - s.myBuy)
+        s.profitRoi = pv / s.myBuy - 1
+      end
     end
   end
   return s
@@ -944,7 +967,9 @@ end
 
 local function sellRowValues(s)
   return {
-    name = nameText(s) .. (s.pv and (" " .. color("d9824b", "감정")) or ""),
+    -- 감정 tag: orange = prospecting wins even against a high ore price, yellow = only against selling now
+    name = nameText(s) .. (s.pv and (" " .. (s.procVerdict == "always" and color("d9824b", "감정")
+      or s.procVerdict == "nowOnly" and color("e0b54a", "감정?") or grey("감정"))) or ""),
     state = SSTATE_TEXT[s.state] or "",
     count = BreakUpLargeNumbers(s.count),
     min = s.min and fmtG(s.min) or (s.state == "unscanned" and grey("–") or grey("없음")),
@@ -1011,6 +1036,7 @@ function M.UpdateSellBox()
   if not s then
     sb.title:SetText(grey("가방의 품목을 고르세요"))
     sb.detail:SetText("")
+    sb.proc:SetText("")
     sb.button:Disable()
     -- nothing selected (or it left the bags): don't leave the previous item's price/quantity behind
     if not frame.priceBox:HasFocus() then frame.priceBox:SetText("") end
@@ -1027,15 +1053,24 @@ function M.UpdateSellBox()
     lines[#lines + 1] = grey(string.format("평소가 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
       (s.floor and s.floor > 0) and fmtG(s.floor) or "–"))
       .. (s.alreadyLowest and color("19c37d", " · 내 매물이 이미 최저가") or "")
+    -- rough guess from your last-season trades (Season.lua, made by scripts/season_ref.py)
+    local S = WowMarketSeason
+    local se = S and S.items and S.items[s.id]
+    if se and s.usual then
+      local src = se[2] == 1 and "내 거래" or se[2] == 2 and "같은 분류 평균" or "전체 평균"
+      lines[#lines + 1] = se[1] >= 1.05
+        and color("5fa8e8", string.format("시즌 시작 예상 상단 ~%s", fmtG(s.usual * se[1])))
+          .. grey(string.format(" (평소가 × %.2f, 지난 %s %s 기준 · 대략치)", se[1], S.label or "시즌", src))
+        or grey(string.format("지난 %s 시작 땐 거의 안 올랐음 (× %.2f, %s 기준)", S.label or "시즌", se[1], src))
+    end
     if s.pv and s.sellNet then
-      local diff = (s.pv - s.sellNet) * s.count
-      if s.state == "process" then
-        lines[#lines + 1] = color("d9824b", string.format("감정하면 개당 %s, 지금 팔면 개당 %s → 감정이 %+.0f%% 이득 (보유 %s개면 약 %s 더)",
-          fmtG(s.pv), fmtG(s.sellNet), s.procGain * 100, BreakUpLargeNumbers(s.count), money(diff)))
-      else
-        lines[#lines + 1] = grey(string.format("감정하면 개당 %s (지금 팔면 %s) — 지금 파는 쪽이 %s",
-          fmtG(s.pv), fmtG(s.sellNet), s.procGain < 0 and string.format("%.0f%% 유리", -s.procGain * 100) or "비슷함"))
-      end
+      -- the per-level table sits in the box's right column (sb.proc); the verdict goes here
+      local v = s.procVerdict
+      lines[#lines + 1] = v == "always" and color("d9824b", string.format("감정하세요: 광석이 높을 때(%s) 팔아도 감정이 낫습니다 (지금 팔 때보다 약 %s 더)",
+          fmtG(s.sellLine), money((s.pv - s.sellNet) * s.count)))
+        or v == "nowOnly" and color("e0b54a", string.format("지금 처분하면 감정이 낫고, 기다릴 수 있으면 광석을 %s 이상에 파는 게 더 낫습니다", fmtG(s.sellLine)))
+        or v == "highOnly" and grey("지금은 광석으로 파세요. 보석이 비쌀 때는 감정이 유리해집니다")
+        or grey("광석으로 파세요. 어느 가격대에서도 감정이 낫지 않습니다")
     end
     sb.button:SetEnabled(not posting)
   end
@@ -1068,6 +1103,21 @@ function M.UpdateSellBox()
   end
   if s.falling then lines[#lines + 1] = color("e5604f", "하락 추세: 기다려도 회복이 어려울 수 있습니다") end
   sb.detail:SetText(table.concat(lines, "\n"))
+  -- ore vs prospecting at three price levels, per ore after the cut; ★ = better at that level
+  local p = {}
+  if s.pv and s.sellNet then
+    local function cmp(label, ore, gem)
+      if not ore or not gem then return end
+      local oreBest = ore >= gem
+      p[#p + 1] = string.format("%s  %s%s  %s%s", label,
+        fmtG(ore), oreBest and color("19c37d", "★") or " ", fmtG(gem), oreBest and "" or color("19c37d", "★"))
+    end
+    p[1] = color("d9824b", "광석 vs 감정") .. grey(" (1개당, 수수료 뺌)")
+    cmp(grey("지금   "), s.sellNet, s.pv)
+    cmp(grey("평소   "), s.oreUsualNet, s.pvUsual)
+    cmp(grey("높을 때"), s.oreHighNet, s.pvHigh)
+  end
+  sb.proc:SetText(table.concat(p, "\n"))
 end
 
 function M.RefreshSell()
@@ -1616,6 +1666,12 @@ local function buildFrame()
   frame.sellStatus:SetWidth(320)
   frame.sellStatus:SetJustifyH("RIGHT")
   frame.sell = sb
+  -- right column under the price/quantity boxes: ore vs prospecting table
+  sb.proc = sb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  sb.proc:SetPoint("TOPLEFT", sb, "TOPRIGHT", -240, -66)
+  sb.proc:SetWidth(230)
+  sb.proc:SetJustifyH("LEFT")
+  sb.proc:SetSpacing(3)
 
   -- clickable price tiers (like Auctionator's listing view): click one to post at that price
   sb.tiers = {}

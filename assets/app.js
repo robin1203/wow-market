@@ -40,6 +40,16 @@
     swingMinSold: 100,   // 되팔기 후보: 하루 판매 추정이 이보다 적으면 제외 (모르면 통과)
     trendFloor: 0.97,    // 7일/28일 중앙값이 이보다 낮으면 하락 추세로 보고 기준을 낮춤
   };
+  // Season-start reference (a rough guess, from your own TSM trades): how much higher you traded in
+  // the first weeks of the last season than in the late-season month before now.
+  const SEASON_REF = {
+    label: '시즌 2',
+    peakFrom: Date.parse('2026-08-20T00:00:00+09:00') / 1000,  // season start
+    peakTo: Date.parse('2026-10-01T00:00:00+09:00') / 1000,    // ~6 weeks in
+    baseFrom: Date.parse('2026-11-01T00:00:00+09:00') / 1000,  // late season (like now)
+    baseTo: Date.parse('2026-12-01T00:00:00+09:00') / 1000,
+    minTrades: 2,
+  };
   const SIG = {
     strong: { label: '적극 매수', rank: 0 },
     buy: { label: '매수', rank: 1 },
@@ -270,13 +280,17 @@
         if (!(q > 0 && p > 0)) continue;
         const e = (items[im[1]] ||= { bq: 0, bv: 0, sq: 0, sv: 0, b30q: 0, b30v: 0, s30q: 0, s30v: 0, lb: null, ls: null });
         e[kind + 'q'] += q; e[kind + 'v'] += q * p;
+        // buys and sells together: [units, value, trades] in the season-start and late-season windows
+        const win = t >= SEASON_REF.peakFrom && t < SEASON_REF.peakTo ? 'sp'
+          : t >= SEASON_REF.baseFrom && t < SEASON_REF.baseTo ? 'sb' : null;
+        if (win) { const w = (e[win] ||= [0, 0, 0]); w[0] += q; w[1] += q * p; w[2] += 1; }
         if (now - t <= 30 * DAY) { e[kind + '30q'] += q; e[kind + '30v'] += q * p; }
         const lastKey = kind === 'b' ? 'lb' : 'ls';
         if (!e[lastKey] || t > e[lastKey][0]) e[lastKey] = [t, p, q];
         rows += 1;
       }
     }
-    return { importedAt: Math.floor(now), rows, realms, items };
+    return { v: 2, importedAt: Math.floor(now), rows, realms, items };
   }
   function tsmFor(id) {
     const e = state.tsm?.items?.[id];
@@ -287,6 +301,36 @@
       buyAll: avg(e.bv, e.bq), sellAll: avg(e.sv, e.sq),
       b30q: e.b30q, s30q: e.s30q, bq: e.bq, sq: e.sq, lastBuy: e.lb, lastSell: e.ls,
     };
+  }
+
+  // Last season's start vs late season, from your trades of this item; items you didn't trade in both
+  // windows use the median of their category (or of everything).
+  function seasonRatios() {
+    const T = state.tsm;
+    if (!T) return null;
+    if (state._season?.tsm === T) return state._season;
+    const own = {};
+    const byCat = {};
+    for (const it of state.items) {
+      const e = T.items[it.id];
+      if (!e?.sp || !e?.sb || e.sp[2] < SEASON_REF.minTrades || e.sb[2] < SEASON_REF.minTrades) continue;
+      const r = (e.sp[1] / e.sp[0]) / (e.sb[1] / e.sb[0]);
+      own[it.id] = { r, peak: e.sp[1] / e.sp[0], base: e.sb[1] / e.sb[0] };
+      (byCat[it.category] ||= []).push(r);
+    }
+    const med = (a) => { const s = [...a].sort((x, y) => x - y); return s.length ? s[Math.floor((s.length - 1) / 2)] : null; };
+    const cat = {};
+    for (const [c, a] of Object.entries(byCat)) cat[c] = med(a);
+    state._season = { tsm: T, own, cat, all: med(Object.values(own).map((o) => o.r)) };
+    return state._season;
+  }
+  function seasonFor(it, usual) {
+    const S = seasonRatios();
+    if (!S || usual == null) return null;
+    const o = S.own[it.id];
+    const r = o ? o.r : S.cat[it.category] ?? S.all;
+    if (r == null) return null;
+    return { r, top: usual * r, own: o || null, from: o ? '내 거래' : S.cat[it.category] != null ? `${it.category} 평균` : '전체 평균' };
   }
 
   // ---------- rendering helpers ----------
@@ -689,6 +733,13 @@
     const sz = sizeInfo();
     const mine = tsmFor(it.id);
     const box = (k, v, tip) => `<div${tip ? ` title="${esc(tip)}"` : ''}><small>${k}${tip ? ' ⓘ' : ''}</small><b>${v}</b></div>`;
+    const usualTg = s ? targetLine(it.id, sizeSeries(s)) : null;
+    const season = seasonFor(it, sig.band?.med ?? usualTg?.med);
+    const seasonTip = season && [
+      `지난 ${SEASON_REF.label} 시작 6주(8/20~9/30) 거래가 ÷ 11월 거래가 = ×${season.r.toFixed(2)} (${season.from})`,
+      season.own ? `내 거래: 시즌 초 ${fmtG(season.own.peak)} → 11월 ${fmtG(season.own.base)}` : '이 품목은 두 기간 거래가 없어 분류 평균을 씀',
+      `지금 평소가 ${fmtG(season.top / season.r)} × ${season.r.toFixed(2)}. 지난 시즌이 반복된다는 가정의 대략치입니다.`,
+    ].join('\n');
 
     // buy guide block
     let guide = '';
@@ -722,6 +773,9 @@
       box('수량 / 매물',`${fmtN(L('qty'))} / ${fmtN(L('n'))}`),
       box('최저가 +5% 이내', fmtN(L('w5')), '최저가 근처에 쌓인 물량 (벽)'),
       box('하루 판매 추정', perDay == null ? '수집 중' : `${fmtN(perDay)}개 이상`, '스냅샷 사이에 사라진 싼 매물로 추정한 하한값'),
+      ...(season ? [box('시즌 시작 예상 상단',
+        season.r < 1.05 ? `<span class="muted">지난 시즌엔 안 오름 (×${season.r.toFixed(2)})</span>`
+          : `<span class="c-season">~${fmtG(season.top)}</span> <small>×${season.r.toFixed(1)}</small>`, seasonTip)] : []),
       ...(mine ? [
         box('내 매입 (30일)', mine.buy30 ? `${fmtG(mine.buy30)} · ${fmtN(mine.b30q)}개` : '없음', 'TSM 기록, 경매장 구매만'),
         box('내 판매 (30일)', mine.sell30 ? `${fmtG(mine.sell30)} · ${fmtN(mine.s30q)}개` : '없음', 'TSM 기록, 수수료 빼기 전 판매가'),
@@ -756,6 +810,11 @@
       series.push(targetSeries(true, tg));
       data.push(flat(tg.price));
     }
+    if (season && season.r >= 1.05) {
+      series.push({ label: `시즌 시작 예상 상단 (×${season.r.toFixed(1)})`, stroke: css('--season'), width: 1.2, dash: [3, 3],
+        value: (u, v) => fmtG(v), points: { show: false } });
+      data.push(flat(season.top));
+    }
     if (mine?.buy30) {
       series.push({ label: '내 매입(30일)', stroke: css('--mine'), width: 1.2, dash: [8, 3], value: (u, v) => fmtG(v), points: { show: false } });
       data.push(flat(mine.buy30));
@@ -781,7 +840,8 @@
     $('tsmBtn').classList.toggle('on', !!T);
     if (!T) { el.textContent = '아직 불러온 기록이 없습니다.'; return; }
     const tracked = state.items.filter((it) => T.items[it.id]).length;
-    el.innerHTML = `불러온 시각 ${fmtTime(T.importedAt)} · 거래 ${fmtN(T.rows)}건 · 추적 품목 중 <b>${tracked}개</b>에 내 기록이 있습니다.`;
+    el.innerHTML = `불러온 시각 ${fmtTime(T.importedAt)} · 거래 ${fmtN(T.rows)}건 · 추적 품목 중 <b>${tracked}개</b>에 내 기록이 있습니다.` +
+      (T.v === 2 ? '' : '<br><b>시즌 시작 예상 상단</b>을 보려면 TSM 파일을 한 번 더 불러오세요.');
   }
 
   // ---------- wiring ----------
