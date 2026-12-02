@@ -151,9 +151,9 @@ local function captureCommodity(itemID)
 end
 
 -- average unit price for buying `qty` units from the live listings (nil if not enough loaded)
-local function liveCost(itemID, qty)
+local function liveCost(itemID, qty, anyAge)
   local L = live[itemID]
-  if not L or time() - L.at > LIVE_TTL then return nil, nil end
+  if not L or (not anyAge and time() - L.at > LIVE_TTL) then return nil, nil end
   qty = math.max(1, qty or 1)
   local need, cost = qty, 0
   for _, lot in ipairs(L.lots) do
@@ -726,29 +726,87 @@ C_Timer.NewTicker(3, function()
   if craftRec and GetTime() - craftRec.lastSeen > AUTO_IDLE then finishCraft() end
 end)
 
--- current price for a size: live if we have it, else the last hourly snapshot
+local function dataTime() return WowMarketData and WowMarketData.ts or 0 end
+
+-- A search of ours older than LIVE_TTL still beats the hourly snapshot when it was made after it.
+local function liveNewer(itemID)
+  local L = live[itemID]
+  if L and L.at > dataTime() then return L end
+  return nil
+end
+
+-- Auctionator's last-seen lowest price, only when it was seen today (its API gives the age in days).
+local function auctionatorMin(itemID)
+  local A = Auctionator and Auctionator.API and Auctionator.API.v1
+  if not (A and A.GetAuctionPriceByItemID and A.GetAuctionAgeByItemID) then return nil end
+  local ok, p = pcall(A.GetAuctionPriceByItemID, ADDON_NAME, itemID)
+  if not ok or type(p) ~= "number" or p <= 0 then return nil end
+  local ok2, age = pcall(A.GetAuctionAgeByItemID, ADDON_NAME, itemID)
+  if not ok2 or age ~= 0 then return nil end
+  return p
+end
+
+-- The newest lowest listing we know of: our own search if made after the snapshot, else the larger of
+-- the snapshot's and Auctionator's (today). Returns price, source text.
+local function latestMin(itemID, it)
+  local L = liveNewer(itemID) or (live[itemID] and time() - live[itemID].at <= LIVE_TTL and live[itemID])
+  if L and L.lots[1] then return L.lots[1][1], "내 조회 " .. ago(L.at) end
+  local snap = it and it.cur and it.cur.min
+  local au = auctionatorMin(itemID)
+  if au and (not snap or au > snap) then return au, "Auctionator 오늘" end
+  return snap, snap and ("시세판 " .. ago(dataTime())) or nil
+end
+
+-- current price for a size: live if we have it, then a search of ours made after the hourly
+-- snapshot, else the snapshot. 3rd value: true when it is the snapshot.
 local function currentPrice(itemID, it, sizeKey, qty)
-  local B, L = liveCost(itemID, qty or SIZE_QTY[sizeKey])
+  qty = qty or SIZE_QTY[sizeKey]
+  local B, L = liveCost(itemID, qty)
   if B then return B, "실시간 " .. ago(L.at) end
   if L then return nil, "실시간 (불러온 매물 부족)" end
+  local N = liveNewer(itemID)
+  if N then
+    local B2 = liveCost(itemID, qty, true)
+    if B2 then return B2, "내 조회 " .. ago(N.at) end
+  end
   if it and it.cur and it.cur[sizeKey] then
-    return it.cur[sizeKey], "시세판 " .. ago(WowMarketData.ts or 0)
+    return it.cur[sizeKey], "시세판 " .. ago(dataTime()), true
   end
   return nil, nil
 end
 
--- The signal as shown: when the item isn't cheap and processing it (ore → gems, gems → dust) brings
--- more than selling it at the current price, say so instead ("추출 적기" / "분쇄 적기").
-local PROCESS_EDGE = 0.03
-local function signalText(s, itemID, B)
-  local sg = SIG[s.key]
-  if B and (s.key == "sell" or s.key == "high" or s.key == "hold") then
-    local pv = processValue(itemID)
-    if pv and pv > B * (1 - AH_CUT) * (1 + PROCESS_EDGE) then
-      return color("d9824b", "● " .. processWord(itemID) .. " 적기")
-    end
+-- The price to judge by. An average over many units can't be below the lowest listing: if a newer
+-- lowest price is above the snapshot's average, the snapshot is out of date (the cheap listings are
+-- gone), so judge by that lowest price. Returns B, source, staleSnapshotValue, lowestSource.
+local function judgedPrice(itemID, it, sizeKey)
+  local B, src, fromSnap = currentPrice(itemID, it, sizeKey)
+  if fromSnap and B then
+    local M, msrc = latestMin(itemID, it)
+    if M and M > B then return M, msrc, B, msrc end
   end
+  return B, src
+end
+
+-- Buying: the signal from the bands ("판매 적기" means very expensive when you are the buyer).
+local function buyText(s)
+  if s.key == "sell" then return color(SIG.high.color, "● 매우 비쌈") end
+  local sg = SIG[s.key]
   return color(sg.color, "● " .. sg.label)
+end
+
+-- What you hold: process it (ore → gems, gems → dust) when that beats selling at the lowest listing,
+-- else sell when the lowest listing is at the 판매 적기 line, else hold.
+local PROCESS_EDGE = 0.03
+local function holdText(itemID, it, s)
+  local M = latestMin(itemID, it)
+  if not M then return nil end
+  local pv = processValue(itemID)
+  if pv and pv > M * (1 - AH_CUT) * (1 + PROCESS_EDGE) then
+    return color("d9824b", "● " .. processWord(itemID) .. " 적기") .. grey(string.format("  (판매보다 %+.0f%%)", (pv / (M * (1 - AH_CUT)) - 1) * 100))
+  end
+  if s.sellLine and M >= s.sellLine then return color(SIG.sell.color, "● 판매 적기") end
+  if s.sellLine then return color(SIG.hold.color, "● 보류") .. grey("  (최저가 " .. fmtG(s.sellLine) .. " 이상에)") end
+  return nil
 end
 
 -- ------------------------------------------------------------------ tooltip
@@ -756,15 +814,22 @@ local function addTooltip(tt, itemID)
   if not item(itemID) then return end -- tooltips only for tracked items (TSM already covers the rest)
   local it, prov = resolveItem(itemID)
   local sizeKey = db.size
-  local B, src = currentPrice(itemID, it, sizeKey)
+  local B, src, staleB, minSrc = judgedPrice(itemID, it, sizeKey)
   local s = evaluate(it, B, sizeKey)
 
   tt:AddLine(" ")
-  tt:AddDoubleLine(color("d9824b", "시세판") .. (it.r and ("  " .. rankText(it.r)) or "") .. (prov and ("  " .. PROV) or ""),
-    signalText(s, itemID, B))
+  tt:AddLine(color("d9824b", "시세판") .. (it.r and ("  " .. rankText(it.r)) or "") .. (prov and ("  " .. PROV) or ""))
+  tt:AddDoubleLine(grey("사기"), buyText(s))
+  local hold = holdText(itemID, it, s)
+  if hold then tt:AddDoubleLine(grey("보유분 (팔기 / " .. processWord(itemID) .. ")"), hold) end
   if s.med then
-    tt:AddDoubleLine(grey(SIZE_LABEL[sizeKey] .. (src and (" · " .. src) or "")),
-      "|cffffffff" .. fmtG(B) .. "|r  " .. fmtPct(s.vsMed, true))
+    if staleB then
+      tt:AddDoubleLine(grey("최저가 · " .. minSrc), "|cffffffff" .. fmtG(B) .. "|r  " .. fmtPct(s.vsMed, true))
+      tt:AddLine(color("e0b54a", string.format("시세판 %s(%s)은 지난 값 — 싼 매물이 빠져 최저가로 판단", SIZE_LABEL[sizeKey], fmtG(staleB))))
+    else
+      tt:AddDoubleLine(grey(SIZE_LABEL[sizeKey] .. (src and (" · " .. src) or "")),
+        "|cffffffff" .. fmtG(B) .. "|r  " .. fmtPct(s.vsMed, true))
+    end
     tt:AddDoubleLine(grey("매수 / 적극 매수"),
       color(SIG.buy.color, "≤ " .. fmtG(s.buy)) .. grey("  /  ") .. color(SIG.strong.color, "≤ " .. fmtG(s.strong)))
     tt:AddDoubleLine(grey("평소가 · 판매 적기"), "|cffffffff" .. fmtG(s.med) .. "|r" .. grey("  ·  최저가 ≥ ") .. color(SIG.sell.color, fmtG(s.sellLine)))
@@ -906,7 +971,7 @@ local function buildPanel()
       return
     end
     local s = evaluate(it, B, sizeKey)
-    self.signal:SetText(signalText(s, itemID, B))
+    self.signal:SetText(buyText(s))
     if not B then
       local loaded = L and L.total or 0
       self:SetLines({
@@ -1151,11 +1216,12 @@ SlashCmdList.WOWMARKET = function(msg)
     for i = 1, math.min(#ids, 6) do
       local iid = ids[i]
       local it = resolveItem(iid)
-      local B, src = currentPrice(iid, it, db.size)
+      local B, src, staleB, minSrc = judgedPrice(iid, it, db.size)
       local s = evaluate(it, B, db.size)
-      say(string.format("%s %s  %s  지금 %s (%s)  매수 ≤ %s  적극 ≤ %s  평소 %s",
-        it.n, it.r and rankText(it.r) or "", signalText(s, iid, B),
-        fmtG(B), src or "-", fmtG(s.buy), fmtG(s.strong), fmtG(s.med)))
+      local hold = holdText(iid, it, s)
+      say(string.format("%s %s  사기 %s%s  지금 %s (%s)  매수 ≤ %s  적극 ≤ %s  평소 %s",
+        it.n, it.r and rankText(it.r) or "", buyText(s), hold and ("  보유분 " .. hold) or "",
+        fmtG(B), staleB and (minSrc .. " 최저가") or src or "-", fmtG(s.buy), fmtG(s.strong), fmtG(s.med)))
     end
   end
 end
