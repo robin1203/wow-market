@@ -508,5 +508,10 @@
   "name": "태양유리 약병",
   "quality": "COMMON",
   "icon": "https://render.worldofwarcraft.com/kr/icons/56/7548906.jpg"
+ },
+ "259085": {
+  "name": "공허에 물든 증강의 룬",
+  "quality": "RARE",
+  "icon": "https://render.worldofwarcraft.com/kr/icons/56/4549099.jpg"
  }
 }
