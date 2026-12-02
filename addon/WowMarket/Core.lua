@@ -755,6 +755,20 @@ local function addTooltip(tt, itemID)
     tt:AddDoubleLine(grey(string.format("감정 가치 (내 기록 %s개)", BreakUpLargeNumbers(sample))),
       "|cffffffff" .. fmtG(pv) .. "|r" .. (cost and ("  " .. fmtPct(pv / cost - 1, false)) or ""))
   end
+  -- season-start guess (Season.lua from scripts/season_ref.py): the price you traded at early last
+  -- season, or the usual price × the category's last-season ratio; % = against today's price
+  local S = WowMarketSeason
+  local se = S and S.items and S.items[itemID]
+  local usual = s.med or (it.cur and it.cur.min)
+  local top = se and (se[3] or (usual and usual * se[1]))
+  if top then
+    local label = grey(se[3] and "시즌 예상 (지난 시즌 초 내 거래가)" or string.format("시즌 예상 (평소가 × %.2f, 분류 평균)", se[1]))
+    if B and top < B * 1.02 then
+      tt:AddDoubleLine(label, grey(se[3] and ("이미 그 이상 (" .. fmtG(top) .. ")") or ("안 오름 (" .. fmtG(top) .. ")")))
+    else
+      tt:AddDoubleLine(label, color("5fa8e8", "~" .. fmtG(top)) .. (B and ("  " .. fmtPct(top / B - 1, false)) or ""))
+    end
+  end
   local myBuy, smart = myCost(itemID)
   if myBuy then
     tt:AddDoubleLine(grey(myCostLabel(smart)), color("b28cff", fmtG(myBuy)))
