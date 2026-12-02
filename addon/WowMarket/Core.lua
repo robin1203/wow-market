@@ -270,7 +270,9 @@ end
 -- (or the fixed price for by-products like 어스름장막 돌).
 -- bandIdx: price the outputs at a 14-day band point instead (3 = usual/median, 4 = high/p75);
 -- outputs without a band fall back to the current price.
-local function processValue(oreID, bandIdx)
+-- An output that is itself processed often enough (a gem you crushed into dust 100+ times) counts at
+-- whichever brings more: selling it, or its own processing value at the same price level.
+local function processValue(oreID, bandIdx, depth)
   local y = combinedYield(oreID)
   if not y or y.ore < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
   local v, missing = 0, 0
@@ -279,9 +281,21 @@ local function processValue(oreID, bandIdx)
     local band = bandIdx and it and it.b and it.b.min
     local p = fixedPrice(gid) or (band and band[bandIdx])
       or liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
-    if p then v = v + (n / y.ore) * p else missing = missing + 1 end
+    local net = p and p * (1 - AH_CUT)
+    if (depth or 0) < 2 and gid ~= oreID then
+      local sub = processValue(gid, bandIdx, (depth or 0) + 1)
+      if sub and (not net or sub > net) then net = sub end
+    end
+    if net then v = v + (n / y.ore) * net else missing = missing + 1 end
   end
-  return math.floor(v * (1 - AH_CUT) + 0.5), y.ore, missing
+  return math.floor(v + 0.5), y.ore, missing
+end
+
+-- what processing this item is called: gems are crushed (분쇄), ore is prospected (감정)
+local function processWord(id)
+  local it = item(id)
+  if it and it.c == "보석" then return "분쇄", "보석" end
+  return "감정", "광석"
 end
 
 -- ---- automatic recording of every prospect / mill -------------------------------------------
@@ -312,9 +326,10 @@ local function finishAuto()
   local counted = r.casts > 0 and (r.casts * r.perCast - r.refund) or nil
   local used, how
   if counted and counted > 0 then
-    used, how = counted, string.format("감정 %d회", r.casts)
+    local w = processWord(r.ore)
+    used, how = counted, string.format("%s %d회", w, r.casts)
     if not r.oreAdded and bagUsed > 0 and bagUsed < counted then
-      used, how = bagUsed, string.format("감정 %d회, 가방 기준", r.casts) -- catches unreported refunds
+      used, how = bagUsed, string.format("%s %d회, 가방 기준", w, r.casts) -- catches unreported refunds
     end
   elseif not r.oreAdded and bagUsed > 0 then
     used, how = bagUsed, "가방 기준" -- casts weren't counted; the bag drop is all we have
@@ -331,7 +346,7 @@ local function finishAuto()
   db.yields[r.ore] = y
   table.sort(parts)
   local total = combinedYield(r.ore)
-  print(string.format("|cffd9824b[시세판]|r 감정 기록: %s %d개 (%s) → %s  |cff8b928f(누적 %s개)|r",
+  print(string.format("|cffd9824b[시세판]|r " .. processWord(r.ore) .. " 기록: %s %d개 (%s) → %s  |cff8b928f(누적 %s개)|r",
     itemName(r.ore), used, how, table.concat(parts, ", "), BreakUpLargeNumbers(total and total.ore or y.ore)))
 end
 
@@ -752,7 +767,7 @@ local function addTooltip(tt, itemID)
   local pv, sample = processValue(itemID)
   if pv then
     local cost = B or (it.cur and it.cur.min)
-    tt:AddDoubleLine(grey(string.format("감정 가치 (내 기록 %s개)", BreakUpLargeNumbers(sample))),
+    tt:AddDoubleLine(grey(string.format("%s 가치 (내 기록 %s개)", processWord(itemID), BreakUpLargeNumbers(sample))),
       "|cffffffff" .. fmtG(pv) .. "|r" .. (cost and ("  " .. fmtPct(pv / cost - 1, false)) or ""))
   end
   -- season-start guess (Season.lua from scripts/season_ref.py): the price you traded at early last
@@ -895,7 +910,7 @@ local function buildPanel()
     local pv = processValue(itemID)
     if pv then
       local gain = pv / B - 1
-      t[#t + 1] = "감정하면 개당 " .. fmtG(pv) .. "  " .. fmtPct(gain, false) ..
+      t[#t + 1] = processWord(itemID) .. "하면 개당 " .. fmtG(pv) .. "  " .. fmtPct(gain, false) ..
         (gain > 0 and color("19c37d", "  가공 이익") or color("e5604f", "  가공 손해"))
     end
     if s.med then
@@ -1142,6 +1157,7 @@ ns.item = item
 ns.evaluate = evaluate
 ns.resolveItem = resolveItem
 ns.processValue = processValue
+ns.processWord = processWord
 ns.finishCraft = finishCraft
 ns.craftValue = craftValue
 ns.recipeItems = recipeItems

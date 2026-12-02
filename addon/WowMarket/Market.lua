@@ -626,7 +626,7 @@ local function rowValues(r)
   local v = { state = STATE_TEXT[r.state] or "" }
   if r.state == "unscanned" and skipped[r.id] then v.state = grey("건너뜀") end
   v.name = nameText(r)
-  if r.viaProcess then v.name = v.name .. " " .. color("d9824b", "감정") end
+  if r.viaProcess then v.name = v.name .. " " .. color("d9824b", (ns.processWord(r.id))) end
   v.maxBuy = fmtG(r.maxBuy)
   v.sellRef = r.bookCapped and color("e0b54a", fmtG(r.sellRef)) or fmtG(r.sellRef) -- yellow: capped by remaining listings
   if r.perDay and r.perDay > 0 then
@@ -811,7 +811,7 @@ function M.UpdateBuyBox()
       notes[#notes + 1] = string.format("남은 매물 기준으로 팔 가격 %s → %s", fmtG(r.usualRef), fmtG(r.sellRef))
     end
     if r.more then notes[#notes + 1] = "상한 안쪽 매물이 더 있을 수 있음" end
-    if r.viaProcess then notes[#notes + 1] = "감정 가치 기준" end
+    if r.viaProcess then notes[#notes + 1] = ns.processWord(r.id) .. " 가치 기준" end
     notes[#notes + 1] = "조회 " .. ns.ago(r.scannedAt)
     lines[#lines + 1] = grey(table.concat(notes, " · "))
   else
@@ -1009,6 +1009,7 @@ local function sellAnalyze(id, b)
   local pv = mdb().process and ns.processValue(id) or nil
   if pv then
     s.pv = pv
+    s.procWord, s.procMat = ns.processWord(id)
     s.sellNet = math.min(target, s.suggest) * (1 - ns.AH_CUT) -- what selling right now would bring
     s.procGain = pv / s.sellNet - 1
     s.pvUsual = ns.processValue(id, 3)
@@ -1057,9 +1058,9 @@ end
 local function sellRowValues(s)
   return {
     -- 감정 tag: orange = prospecting wins even against a high ore price, yellow = only against selling now
-    name = nameText(s) .. (s.pv and (" " .. (s.procVerdict == "always" and color("d9824b", "감정")
-      or s.procVerdict == "nowOnly" and color("e0b54a", "감정?") or grey("감정"))) or ""),
-    state = SSTATE_TEXT[s.state] or "",
+    name = nameText(s) .. (s.pv and (" " .. (s.procVerdict == "always" and color("d9824b", s.procWord)
+      or s.procVerdict == "nowOnly" and color("e0b54a", s.procWord .. "?") or grey(s.procWord))) or ""),
+    state = s.state == "process" and color("d9824b", s.procWord .. " 유리") or SSTATE_TEXT[s.state] or "",
     count = BreakUpLargeNumbers(s.count),
     min = s.min and fmtG(s.min) or (s.state == "unscanned" and grey("–") or grey("없음")),
     wall = s.wall and BreakUpLargeNumbers(s.wall) or "",
@@ -1158,10 +1159,11 @@ function M.UpdateSellBox()
     if s.pv and s.sellNet then
       -- the per-level table sits in the box's right column (sb.proc); the verdict goes here
       local v = s.procVerdict
-      lines[#lines + 1] = v == "always" and color("d9824b", string.format("감정하세요 — 광석이 높을 때 팔아도 감정이 낫습니다 (지금 팔 때보다 +%s)",
-          gold((s.pv - s.sellNet) * s.count)))
-        or v == "nowOnly" and color("e0b54a", string.format("지금 처분하면 감정, 기다릴 수 있으면 광석을 %s 이상에", fmtG(s.sellLine)))
-        or grey("광석으로 파는 게 낫습니다")
+      local w, m = s.procWord, s.procMat
+      lines[#lines + 1] = v == "always" and color("d9824b", string.format("%s하세요 — %s이 높을 때 팔아도 %s가 낫습니다 (지금 팔 때보다 +%s)",
+          w, m, w, gold((s.pv - s.sellNet) * s.count)))
+        or v == "nowOnly" and color("e0b54a", string.format("지금 처분하면 %s, 기다릴 수 있으면 %s을 %s 이상에", w, m, fmtG(s.sellLine)))
+        or grey(m .. "으로 파는 게 낫습니다")
     end
     sb.button:SetEnabled(not posting)
   end
@@ -1201,7 +1203,7 @@ function M.UpdateSellBox()
       p[#p + 1] = string.format("%s  %s%s  %s%s", label,
         fmtG(ore), oreBest and color("19c37d", "★") or " ", fmtG(gem), oreBest and "" or color("19c37d", "★"))
     end
-    p[1] = color("d9824b", "광석 vs 감정") .. grey(" (1개당, 수수료 뺌)")
+    p[1] = color("d9824b", s.procMat .. " vs " .. s.procWord) .. grey(" (1개당, 수수료 뺌)")
     cmp(grey("지금   "), s.sellNet, s.pv)
     cmp(grey("평소   "), s.oreUsualNet, s.pvUsual)
     cmp(grey("높을 때"), s.oreHighNet, s.pvHigh)
