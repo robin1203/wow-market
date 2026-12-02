@@ -886,7 +886,7 @@ local SCOLS = {
 local DURATION_TEXT = { [1] = "12시간", [2] = "24시간", [3] = "48시간" }
 local SSTATE_RANK = { process = 0, good = 1, sell = 2, hold = 3, unscanned = 4, nobase = 5 }
 local SSTATE_TEXT = {
-  process = color("d9824b", "감정 유리"),
+  process = color("d9824b", "추출 유리"),
   good = color("ff8a5b", "판매 적기"),
   sell = color("e0b54a", "판매 가능"),
   hold = color("e5604f", "보류"),
@@ -1027,8 +1027,8 @@ local function sellAnalyze(id, b)
     else
       s.procVerdict = "never"
     end
-    -- "감정 유리" only when it also beats waiting for a high ore price; otherwise the row keeps its
-    -- sell/hold verdict and the yellow "감정?" tag says prospecting beats selling right now
+    -- "추출 유리" only when it also beats waiting for a high ore price; otherwise the row keeps its
+    -- sell/hold verdict and the yellow "추출?" tag says prospecting beats selling right now
     if s.procVerdict == "always" then
       s.state = "process"
       s.value = s.count * pv / (1 - ns.AH_CUT) -- sort by comparable gross value
@@ -1057,7 +1057,7 @@ end
 
 local function sellRowValues(s)
   return {
-    -- 감정 tag: orange = prospecting wins even against a high ore price, yellow = only against selling now
+    -- 추출 tag: orange = prospecting wins even against a high ore price, yellow = only against selling now
     name = nameText(s) .. (s.pv and (" " .. (s.procVerdict == "always" and color("d9824b", s.procWord)
       or s.procVerdict == "nowOnly" and color("e0b54a", s.procWord .. "?") or grey(s.procWord))) or ""),
     state = s.state == "process" and color("d9824b", s.procWord .. " 유리") or SSTATE_TEXT[s.state] or "",
@@ -1653,7 +1653,7 @@ local function buildFrame()
   pc:SetScript("OnClick", function(self) mdb().process = self:GetChecked() and true or false reanalyzeAll() M.Refresh() end)
   local l3 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   l3:SetPoint("LEFT", pc, "RIGHT", 2, 0)
-  l3:SetText("감정")
+  l3:SetText("추출")
 
   -- 분류: categories you never buy are hidden from the list and left out of every scan
   local catBtn = CreateFrame("Button", nil, bv, "UIPanelButtonTemplate")

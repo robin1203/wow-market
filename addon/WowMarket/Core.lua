@@ -217,7 +217,7 @@ end
 local PROV = color("b28cff", "TSM 임시 기준")
 
 -- ------------------------------------------------------------------ prospecting yields (measured by you)
--- /wm 감정 시작 → prospect one kind of ore → /wm 감정 끝. Bag counts of every tracked item are
+-- /wm 추출 시작 → prospect one kind of ore → /wm 추출 끝. Bag counts of every tracked item are
 -- compared; the one ore that went down is the input, everything that went up is the output.
 -- Totals accumulate in WowMarketDB.yields[oreID] = { ore = units used, out = { [itemID] = units } }.
 local MIN_YIELD_SAMPLE = 100
@@ -291,11 +291,11 @@ local function processValue(oreID, bandIdx, depth)
   return math.floor(v + 0.5), y.ore, missing
 end
 
--- what processing this item is called: gems are crushed (분쇄), ore is prospected (감정)
+-- what processing this item is called: gems are crushed (분쇄), ore is prospected (추출)
 local function processWord(id)
   local it = item(id)
   if it and it.c == "보석" then return "분쇄", "보석" end
-  return "감정", "광석"
+  return "추출", "광석"
 end
 
 -- ---- automatic recording of every prospect / mill -------------------------------------------
@@ -737,6 +737,20 @@ local function currentPrice(itemID, it, sizeKey, qty)
   return nil, nil
 end
 
+-- The signal as shown: when the item isn't cheap and processing it (ore → gems, gems → dust) brings
+-- more than selling it at the current price, say so instead ("추출 적기" / "분쇄 적기").
+local PROCESS_EDGE = 0.03
+local function signalText(s, itemID, B)
+  local sg = SIG[s.key]
+  if B and (s.key == "sell" or s.key == "high" or s.key == "hold") then
+    local pv = processValue(itemID)
+    if pv and pv > B * (1 - AH_CUT) * (1 + PROCESS_EDGE) then
+      return color("d9824b", "● " .. processWord(itemID) .. " 적기")
+    end
+  end
+  return color(sg.color, "● " .. sg.label)
+end
+
 -- ------------------------------------------------------------------ tooltip
 local function addTooltip(tt, itemID)
   if not item(itemID) then return end -- tooltips only for tracked items (TSM already covers the rest)
@@ -744,11 +758,10 @@ local function addTooltip(tt, itemID)
   local sizeKey = db.size
   local B, src = currentPrice(itemID, it, sizeKey)
   local s = evaluate(it, B, sizeKey)
-  local sg = SIG[s.key]
 
   tt:AddLine(" ")
   tt:AddDoubleLine(color("d9824b", "시세판") .. (it.r and ("  " .. rankText(it.r)) or "") .. (prov and ("  " .. PROV) or ""),
-    color(sg.color, "● " .. sg.label))
+    signalText(s, itemID, B))
   if s.med then
     tt:AddDoubleLine(grey(SIZE_LABEL[sizeKey] .. (src and (" · " .. src) or "")),
       "|cffffffff" .. fmtG(B) .. "|r  " .. fmtPct(s.vsMed, true))
@@ -893,8 +906,7 @@ local function buildPanel()
       return
     end
     local s = evaluate(it, B, sizeKey)
-    local sg = SIG[s.key]
-    self.signal:SetText(color(sg.color, "● " .. sg.label))
+    self.signal:SetText(signalText(s, itemID, B))
     if not B then
       local loaded = L and L.total or 0
       self:SetLines({
@@ -1000,8 +1012,8 @@ local function status()
       db.tooltip and "켜짐" or "꺼짐", db.panel and "켜짐" or "꺼짐"))
   end
   say("/wm size 1|500|1000|5000  ·  /wm tip  ·  /wm panel  ·  /wm reset  ·  /wm <이름 또는 ID>")
-  say("/wm 감정 (산출량 보기, 감정하면 자동 기록)  ·  /wm 감정 자동 (켜기/끄기)  ·  /wm 감정 초기화 <광석>")
-  say("/wm 고정가 (감정 가치 계산에 쓸 고정 가격 보기/설정)")
+  say("/wm 추출 (산출량 보기, 추출하면 자동 기록)  ·  /wm 추출 자동 (켜기/끄기)  ·  /wm 추출 초기화 <광석>")
+  say("/wm 고정가 (추출 가치 계산에 쓸 고정 가격 보기/설정)")
 end
 
 SLASH_WOWMARKET1 = "/wm"
@@ -1073,14 +1085,14 @@ SlashCmdList.WOWMARKET = function(msg)
       db.priceFix[id] = math.floor(g * 10000 + 0.5)
       say(string.format("%s 고정가 %s", itemName(id), fmtG(db.priceFix[id])))
     end
-  elseif cmd == "감정" or cmd == "prospect" then
+  elseif cmd == "추출" or cmd == "감정" or cmd == "prospect" then
     local sub, rest = (arg or ""):match("^(%S*)%s*(.-)$")
     db.yields = db.yields or {}
     if sub == "시작" or sub == "start" then
       recording = { counts = countAll(), at = time() }
-      say("감정 기록 시작. 한 종류의 광석만 감정한 뒤 /wm 감정 끝 을 입력하세요.")
+      say("추출 기록 시작. 한 종류의 광석만 추출한 뒤 /wm 추출 끝 을 입력하세요.")
     elseif sub == "끝" or sub == "stop" then
-      if not recording then say("먼저 /wm 감정 시작 을 입력하세요.") return end
+      if not recording then say("먼저 /wm 추출 시작 을 입력하세요.") return end
       local now, used, gained = countAll(), {}, {}
       for id, before in pairs(recording.counts) do
         local d = (now[id] or 0) - before
@@ -1106,12 +1118,12 @@ SlashCmdList.WOWMARKET = function(msg)
         y.ore < MIN_YIELD_SAMPLE and string.format(" (가공 가치는 %d개부터 계산)", MIN_YIELD_SAMPLE) or ""))
     elseif sub == "초기화" or sub == "reset" then
       local ids = rest ~= "" and findItems(rest) or {}
-      if #ids == 0 then say("/wm 감정 초기화 <광석 이름 또는 ID>") return end
+      if #ids == 0 then say("/wm 추출 초기화 <광석 이름 또는 ID>") return end
       for _, id in ipairs(ids) do db.yields[id] = nil end
-      say(#ids .. "개 광석의 내 감정 기록을 지웠습니다. (Yields.lua의 시작 자료는 남아 있습니다)")
+      say(#ids .. "개 광석의 내 추출 기록을 지웠습니다. (Yields.lua의 시작 자료는 남아 있습니다)")
     elseif sub == "자동" or sub == "auto" then
       db.autoYield = db.autoYield == false
-      say("감정·제분 자동 기록 " .. (db.autoYield and "켜짐" or "꺼짐"))
+      say("추출·분쇄 자동 기록 " .. (db.autoYield and "켜짐" or "꺼짐"))
     else
       local ores = {}
       for ore in pairs(db.yields) do ores[ore] = true end
@@ -1127,11 +1139,11 @@ SlashCmdList.WOWMARKET = function(msg)
           local v = processValue(ore)
           say(string.format("%s (%s개: 시작 자료 %s + 내 기록 %s) 100개당: %s%s", itemName(ore), BreakUpLargeNumbers(y.ore),
             BreakUpLargeNumbers(y.seedOre), BreakUpLargeNumbers(y.mineOre), table.concat(parts, ", "),
-            v and ("  · 감정 가치 " .. fmtG(v) .. "/개") or ""))
+            v and ("  · 추출 가치 " .. fmtG(v) .. "/개") or ""))
         end
       end
-      if not any then say("감정 기록이 없습니다. 감정하면 자동으로 기록됩니다.") end
-      say(grey("자동 기록 " .. (db.autoYield == false and "꺼짐" or "켜짐") .. " (/wm 감정 자동)"))
+      if not any then say("추출 기록이 없습니다. 추출하면 자동으로 기록됩니다.") end
+      say(grey("자동 기록 " .. (db.autoYield == false and "꺼짐" or "켜짐") .. " (/wm 추출 자동)"))
     end
   else
     local ids = findItems(msg)
@@ -1142,7 +1154,7 @@ SlashCmdList.WOWMARKET = function(msg)
       local B, src = currentPrice(iid, it, db.size)
       local s = evaluate(it, B, db.size)
       say(string.format("%s %s  %s  지금 %s (%s)  매수 ≤ %s  적극 ≤ %s  평소 %s",
-        it.n, it.r and rankText(it.r) or "", color(SIG[s.key].color, SIG[s.key].label),
+        it.n, it.r and rankText(it.r) or "", signalText(s, iid, B),
         fmtG(B), src or "-", fmtG(s.buy), fmtG(s.strong), fmtG(s.med)))
     end
   end
@@ -1214,7 +1226,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, _, arg3)
   elseif event == "PLAYER_LOGIN" then
     if db.yieldsResetNotice then
       db.yieldsResetNotice = nil
-      say("감정 기록 방식을 고쳤습니다 (감정 횟수 기준). 예전 자동 기록은 광석 수가 부풀려졌을 수 있어 따로 보관하고 새로 쌓습니다.")
+      say("추출 기록 방식을 고쳤습니다 (추출 횟수 기준). 예전 자동 기록은 광석 수가 부풀려졌을 수 있어 따로 보관하고 새로 쌓습니다.")
     end
     local ts = WowMarketData and WowMarketData.ts or 0
     if ts == 0 then
