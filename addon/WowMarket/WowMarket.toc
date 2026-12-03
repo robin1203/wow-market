@@ -1,4 +1,4 @@
-## Interface: 120105
+## Interface: 120107
 ## Title: WowMarket |cffd9824b시세판|r
 ## Notes: 시세판의 매수 기준을 툴팁과 경매장 옆 패널에 표시합니다.
 ## Version: 1.0.0
