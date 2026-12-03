@@ -272,23 +272,49 @@ end
 -- outputs without a band fall back to the current price.
 -- An output that is itself processed often enough (a gem you crushed into dust 100+ times) counts at
 -- whichever brings more: selling it, or its own processing value at the same price level.
-local function processValue(oreID, bandIdx, depth)
+local processValue
+
+-- One output's worth (after the cut) and whether processing it beats selling it.
+local function outputValue(oreID, gid, bandIdx, depth)
+  local it = item(gid)
+  local band = bandIdx and it and it.b and it.b.min
+  local p = fixedPrice(gid) or (band and band[bandIdx])
+    or liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
+  local net = p and p * (1 - AH_CUT)
+  if (depth or 0) < 2 and gid ~= oreID then
+    local sub = processValue(gid, bandIdx, (depth or 0) + 1)
+    if sub and (not net or sub > net) then return sub, true end
+  end
+  return net, false
+end
+
+processValue = function(oreID, bandIdx, depth)
   local y = combinedYield(oreID)
   if not y or y.ore < MIN_YIELD_SAMPLE then return nil, y and y.ore or 0 end
   local v, missing = 0, 0
   for gid, n in pairs(y.out) do
-    local it = item(gid)
-    local band = bandIdx and it and it.b and it.b.min
-    local p = fixedPrice(gid) or (band and band[bandIdx])
-      or liveCost(gid, 1) or (it and it.cur and it.cur.min) or tsmValue("DBMarket", gid)
-    local net = p and p * (1 - AH_CUT)
-    if (depth or 0) < 2 and gid ~= oreID then
-      local sub = processValue(gid, bandIdx, (depth or 0) + 1)
-      if sub and (not net or sub > net) then net = sub end
-    end
+    local net = outputValue(oreID, gid, bandIdx, depth)
     if net then v = v + (n / y.ore) * net else missing = missing + 1 end
   end
   return math.floor(v + 0.5), y.ore, missing
+end
+
+-- At current prices, which gems coming out of this ore are better crushed and which sold.
+-- { crush = {ids}, sell = {ids} } (gems only; by-products are always sold), nil without a record.
+local function processPlan(oreID)
+  local y = combinedYield(oreID)
+  if not y or y.ore < MIN_YIELD_SAMPLE then return nil end
+  local plan = { crush = {}, sell = {} }
+  for gid in pairs(y.out) do
+    local it = item(gid)
+    if it and it.c == "보석" then
+      local _, crushed = outputValue(oreID, gid, nil, 0)
+      table.insert(crushed and plan.crush or plan.sell, gid)
+    end
+  end
+  table.sort(plan.crush)
+  table.sort(plan.sell)
+  return plan
 end
 
 -- what processing this item is called: gems are crushed (분쇄), ore is prospected (추출)
@@ -802,7 +828,9 @@ local function holdText(itemID, it, s)
   if not M then return nil end
   local pv = processValue(itemID)
   if pv and pv > M * (1 - AH_CUT) * (1 + PROCESS_EDGE) then
-    return color("d9824b", "● " .. processWord(itemID) .. " 적기") .. grey(string.format("  (판매보다 %+.0f%%)", (pv / (M * (1 - AH_CUT)) - 1) * 100))
+    local plan = processPlan(itemID)
+    local then_ = (plan and #plan.crush > 0) and " → 분쇄" or ""
+    return color("d9824b", "● " .. processWord(itemID) .. then_ .. " 적기") .. grey(string.format("  (판매보다 %+.0f%%)", (pv / (M * (1 - AH_CUT)) - 1) * 100))
   end
   if s.sellLine and M >= s.sellLine then return color(SIG.sell.color, "● 판매 적기") end
   if s.sellLine then return color(SIG.hold.color, "● 보류") .. grey("  (최저가 " .. fmtG(s.sellLine) .. " 이상에)") end
@@ -847,6 +875,17 @@ local function addTooltip(tt, itemID)
     local cost = B or (it.cur and it.cur.min)
     tt:AddDoubleLine(grey(string.format("%s 가치 (내 기록 %s개)", processWord(itemID), BreakUpLargeNumbers(sample))),
       "|cffffffff" .. fmtG(pv) .. "|r" .. (cost and ("  " .. fmtPct(pv / cost - 1, false)) or ""))
+    -- what to do with each gem that comes out, at current prices
+    local plan = processPlan(itemID)
+    if plan and #plan.crush > 0 then
+      local function names(ids)
+        local t = {}
+        for _, id in ipairs(ids) do t[#t + 1] = itemName(id) end
+        return table.concat(t, ", ")
+      end
+      tt:AddLine(color("d9824b", "  분쇄: ") .. names(plan.crush), 1, 1, 1, true)
+      if #plan.sell > 0 then tt:AddLine(grey("  판매: " .. names(plan.sell)), 1, 1, 1, true) end
+    end
   end
   -- season-start guess (Season.lua from scripts/season_ref.py): the price you traded at early last
   -- season, or the usual price × the category's last-season ratio; % = against today's price
@@ -1236,6 +1275,8 @@ ns.evaluate = evaluate
 ns.resolveItem = resolveItem
 ns.processValue = processValue
 ns.processWord = processWord
+ns.processPlan = processPlan
+ns.itemName = itemName
 ns.finishCraft = finishCraft
 ns.craftValue = craftValue
 ns.recipeItems = recipeItems

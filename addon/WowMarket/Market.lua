@@ -1010,6 +1010,8 @@ local function sellAnalyze(id, b)
   if pv then
     s.pv = pv
     s.procWord, s.procMat = ns.processWord(id)
+    local plan = ns.processPlan(id)
+    s.thenCrush = plan and #plan.crush > 0
     s.sellNet = math.min(target, s.suggest) * (1 - ns.AH_CUT) -- what selling right now would bring
     s.procGain = pv / s.sellNet - 1
     s.pvUsual = ns.processValue(id, 3)
@@ -1060,7 +1062,7 @@ local function sellRowValues(s)
     -- 추출 tag: orange = prospecting wins even against a high ore price, yellow = only against selling now
     name = nameText(s) .. (s.pv and (" " .. (s.procVerdict == "always" and color("d9824b", s.procWord)
       or s.procVerdict == "nowOnly" and color("e0b54a", s.procWord .. "?") or grey(s.procWord))) or ""),
-    state = s.state == "process" and color("d9824b", s.procWord .. " 유리") or SSTATE_TEXT[s.state] or "",
+    state = s.state == "process" and color("d9824b", s.procWord .. (s.thenCrush and "→분쇄" or "") .. " 유리") or SSTATE_TEXT[s.state] or "",
     count = BreakUpLargeNumbers(s.count),
     min = s.min and fmtG(s.min) or (s.state == "unscanned" and grey("–") or grey("없음")),
     wall = s.wall and BreakUpLargeNumbers(s.wall) or "",
@@ -1164,6 +1166,13 @@ function M.UpdateSellBox()
           w, m, w, gold((s.pv - s.sellNet) * s.count)))
         or v == "nowOnly" and color("e0b54a", string.format("지금 처분하면 %s, 기다릴 수 있으면 %s을 %s 이상에", w, m, fmtG(s.sellLine)))
         or grey(m .. "으로 파는 게 낫습니다")
+      -- which gems that come out to crush rather than sell (current prices)
+      local plan = v ~= "never" and ns.processPlan(s.id)
+      if plan and #plan.crush > 0 then
+        local t = {}
+        for _, id in ipairs(plan.crush) do t[#t + 1] = ns.itemName(id) end
+        lines[#lines + 1] = grey(w .. " 후 분쇄: ") .. table.concat(t, ", ")
+      end
     end
     sb.button:SetEnabled(not posting)
   end
