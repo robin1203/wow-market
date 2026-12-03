@@ -19,6 +19,7 @@ local SIG = {
   hold   = { label = "보통",     color = "e0b54a" },
   high   = { label = "비쌈",     color = "e5604f" },
   sell   = { label = "판매 적기", color = "ff8a5b" },
+  season = { label = "시즌 매수", color = "5fa8e8" },
   thin   = { label = "물량 부족", color = "8b928f" },
   na     = { label = "기준 없음", color = "8b928f" },
 }
@@ -813,11 +814,58 @@ local function judgedPrice(itemID, it, sizeKey)
   return B, src
 end
 
--- Buying: the signal from the bands ("판매 적기" means very expensive when you are the buyer).
+-- Buying, judged exactly like the [사기] list: resell at the usual lowest price (14-day median of the
+-- lowest listing, pulled down by a falling trend) or, for ore/gems with a record, the processing value
+-- — whichever is higher — and keep the 순익% target after the cut. 적극 매수 = 10 points more than
+-- that. Above the buy cap but under the season cap (season-start guess with 시즌%) = 시즌 매수.
+-- Replaces the band-percentile key from evaluate(); the website keeps the percentile rule.
+local STRONG_EXTRA = 0.10
+local function judgeBuy(itemID, it, s)
+  if not s.med then return s end
+  local cfg = (db and db.market) or {}
+  local net = (cfg.net or 10) / 100
+  local seasonNet = (cfg.seasonNet or 30) / 100
+  local usual = (it.b and it.b.min and it.b.min[3]) or s.med
+  local sellRef = math.floor(usual * (it.t and math.min(1, it.t) or 1) + 0.5)
+  local unit = sellRef * (1 - AH_CUT)
+  if cfg.process ~= false then
+    local pv = processValue(itemID)
+    if pv and pv > unit then unit, s.viaProcess = pv, true end
+  end
+  s.sellRef = sellRef
+  s.buy = math.floor(unit / (1 + net))
+  s.strong = math.floor(unit / (1 + net + STRONG_EXTRA))
+  local S = WowMarketSeason
+  local se = S and S.items and S.items[itemID]
+  local top = se and (se[3] or sellRef * se[1])
+  if top and top > sellRef * 1.05 then
+    s.seasonTop = top
+    s.seasonMax = math.floor(top * (1 - AH_CUT) / (1 + seasonNet))
+  end
+  if s.B then
+    if s.B <= s.strong then s.key = "strong"
+    elseif s.B <= s.buy then s.key = "buy"
+    elseif s.seasonMax and s.B <= s.seasonMax then s.key = "season"
+    else s.key = "high" end
+    s.resell = unit / s.B - 1
+  end
+  return s
+end
+
+local function evalBuy(itemID, it, B, sizeKey)
+  return judgeBuy(itemID, it, evaluate(it, B, sizeKey))
+end
+
 local function buyText(s)
-  if s.key == "sell" then return color(SIG.high.color, "● 매우 비쌈") end
-  local sg = SIG[s.key]
+  local sg = SIG[s.key] or SIG.na
   return color(sg.color, "● " .. sg.label)
+end
+
+-- "매수 ≤ X  적극 ≤ Y  시즌 ≤ Z"
+local function buyLimits(s, sep)
+  sep = sep or "   "
+  return "매수 ≤ " .. color(SIG.buy.color, fmtG(s.buy)) .. sep .. "적극 ≤ " .. color(SIG.strong.color, fmtG(s.strong))
+    .. (s.seasonMax and (sep .. "시즌 ≤ " .. color(SIG.season.color, fmtG(s.seasonMax))) or "")
 end
 
 -- What you hold: process it (ore → gems, gems → dust) when that beats selling at the lowest listing,
@@ -843,7 +891,7 @@ local function addTooltip(tt, itemID)
   local it, prov = resolveItem(itemID)
   local sizeKey = db.size
   local B, src, staleB, minSrc = judgedPrice(itemID, it, sizeKey)
-  local s = evaluate(it, B, sizeKey)
+  local s = evalBuy(itemID, it, B, sizeKey)
 
   tt:AddLine(" ")
   tt:AddLine(color("d9824b", "시세판") .. (it.r and ("  " .. rankText(it.r)) or "") .. (prov and ("  " .. PROV) or ""))
@@ -858,8 +906,8 @@ local function addTooltip(tt, itemID)
       tt:AddDoubleLine(grey(SIZE_LABEL[sizeKey] .. (src and (" · " .. src) or "")),
         "|cffffffff" .. fmtG(B) .. "|r  " .. fmtPct(s.vsMed, true))
     end
-    tt:AddDoubleLine(grey("매수 / 적극 매수"),
-      color(SIG.buy.color, "≤ " .. fmtG(s.buy)) .. grey("  /  ") .. color(SIG.strong.color, "≤ " .. fmtG(s.strong)))
+    tt:AddDoubleLine(grey(string.format("살 만한 가격 (순익 %d%%%s)", (db.market and db.market.net) or 10,
+      s.viaProcess and (", " .. processWord(itemID) .. " 기준") or "")), buyLimits(s, "  "))
     tt:AddDoubleLine(grey("평소가 · 판매 적기"), "|cffffffff" .. fmtG(s.med) .. "|r" .. grey("  ·  최저가 ≥ ") .. color(SIG.sell.color, fmtG(s.sellLine)))
     if s.trend and s.trend < RULES.trendFloor then
       tt:AddLine(color("e5604f", string.format("하락 추세 (%+.1f%%) — 기준을 낮춰 계산", (s.trend - 1) * 100)))
@@ -1009,13 +1057,13 @@ local function buildPanel()
       })
       return
     end
-    local s = evaluate(it, B, sizeKey)
+    local s = evalBuy(itemID, it, B, sizeKey)
     self.signal:SetText(buyText(s))
     if not B then
       local loaded = L and L.total or 0
       self:SetLines({
         grey(string.format("불러온 매물 %s개 — %s개를 살 수 없습니다", BreakUpLargeNumbers(loaded), BreakUpLargeNumbers(qty))),
-        s.med and ("매수 ≤ " .. color(SIG.buy.color, fmtG(s.buy)) .. "   적극 ≤ " .. color(SIG.strong.color, fmtG(s.strong))) or "",
+        s.med and buyLimits(s) or "",
         s.med and ("평소가 |cffffffff" .. fmtG(s.med) .. "|r") or "",
       })
       return
@@ -1031,8 +1079,8 @@ local function buildPanel()
     end
     if s.med then
       t[#t + 1] = "평소보다 " .. fmtPct(s.vsMed, true) .. grey("   평소가 ") .. fmtG(s.med)
-      t[#t + 1] = "매수 ≤ " .. color(SIG.buy.color, fmtG(s.buy)) .. "   적극 ≤ " .. color(SIG.strong.color, fmtG(s.strong))
-      t[#t + 1] = "평소가에 되팔면 " .. fmtPct(s.resell, false) .. grey(" (수수료 5% 뺀 순익)")
+      t[#t + 1] = buyLimits(s)
+      t[#t + 1] = (s.viaProcess and (processWord(itemID) .. "해서 팔면 ") or "평소가에 되팔면 ") .. fmtPct(s.resell, false) .. grey(" (수수료 5% 뺀 순익)")
       t[#t + 1] = string.format("총 %s", GetMoneyString and GetMoneyString(B * qty, true) or fmtG(B * qty))
       if s.trend and s.trend < RULES.trendFloor then
         t[#t + 1] = color("e5604f", string.format("하락 추세 %+.1f%% — 기준을 낮춰 계산", (s.trend - 1) * 100))
@@ -1256,11 +1304,11 @@ SlashCmdList.WOWMARKET = function(msg)
       local iid = ids[i]
       local it = resolveItem(iid)
       local B, src, staleB, minSrc = judgedPrice(iid, it, db.size)
-      local s = evaluate(it, B, db.size)
+      local s = evalBuy(iid, it, B, db.size)
       local hold = holdText(iid, it, s)
-      say(string.format("%s %s  사기 %s%s  지금 %s (%s)  매수 ≤ %s  적극 ≤ %s  평소 %s",
+      say(string.format("%s %s  사기 %s%s  지금 %s (%s)  %s  평소 %s",
         it.n, it.r and rankText(it.r) or "", buyText(s), hold and ("  보유분 " .. hold) or "",
-        fmtG(B), staleB and (minSrc .. " 최저가") or src or "-", fmtG(s.buy), fmtG(s.strong), fmtG(s.med)))
+        fmtG(B), staleB and (minSrc .. " 최저가") or src or "-", s.med and buyLimits(s, "  ") or "", fmtG(s.med)))
     end
   end
 end
