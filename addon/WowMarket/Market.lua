@@ -24,7 +24,7 @@ local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseS
 -- minDaily: items selling fewer units per day than this are "판매 느림" and ranked below real buys
 -- seasonNet: target return for 시즌 매수 (held for months, priced off a one-season guess → higher bar)
 -- items selling under half of minDaily are hidden from the buy list and never scanned
-local MDEFAULTS = { net = 10, seasonNet = 30, days = 3, process = true, duration = 2, share = 25, minDaily = 50 }
+local MDEFAULTS = { net = 10, seasonNet = 30, days = 3, holdWarn = 30, process = true, duration = 2, share = 25, minDaily = 50 }
 local HIDE_BELOW = 0.5
 local UNKNOWN_SALES_SHARE = 0.10 -- buy cap when daily sales are unknown: 10% of what is listed
 local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much to be recommended
@@ -169,8 +169,10 @@ local function analyze(id)
     r.unknownSales = true
   end
   r.fullCap = cap
+  -- what you already hold doesn't reduce the quantity (stocking up for the season is deliberate);
+  -- it is shown as days' worth of your sales instead, yellow from 보유경고 (holdWarn)
   r.held, r.heldTSM = held(id)
-  cap = math.max(0, cap - r.held)
+  r.heldDays = (myPerDay and r.held > 0) and (r.held / myPerDay) or nil
   -- units at or below `limit`, capped; returns quantity, cost, and how many were below the limit
   local function take(limit)
     local q, cost, below = 0, 0, 0
@@ -226,27 +228,13 @@ local function analyze(id)
   r.more = (not L.full) and L.lots[#L.lots] and L.lots[#L.lots][1] <= maxBuy
   if q > 0 then
     r.state = (perDay and perDay > 0 and perDay < cfg.minDaily) and "slow" or "buy"
-  elseif cap == 0 and below > 0 then
-    r.state = "stocked" -- cheap enough, but you already hold days' worth
-    -- for reference: the return if you did buy the usual amount (days' worth, holdings ignored)
-    local rq, rc = 0, 0
-    for _, lot in ipairs(L.lots) do
-      if lot[1] > maxBuy or rq >= r.fullCap then break end
-      local n = math.min(lot[2], r.fullCap - rq)
-      rq, rc = rq + n, rc + n * lot[1]
-    end
-    if rq > 0 then
-      r.refQty = rq
-      r.refAvg = rc / rq
-      r.refRoi = unitValue / r.refAvg - 1
-    end
   else
     r.state = L.total == 0 and "empty" or "none"
   end
 
   -- Season stock-up: too dear against today's usual price, but cheap against the season-start guess
   -- (Season.lua from your last-season trades: the price you traded at early last season, else usual × ratio).
-  -- Same net target as the normal buy cap, quantity up to days' worth (holdings ignored: stocking up is deliberate).
+  -- Own net target (시즌%), quantity up to days' worth like a normal buy.
   local S = WowMarketSeason
   local se = S and S.items and S.items[id]
   local top = se and (se[3] or sellRef * se[1])
@@ -270,17 +258,25 @@ local function analyze(id)
   return r
 end
 
-local STATE_RANK = { buy = 0, slow = 1, season = 2, stocked = 3, unscanned = 4, none = 5, empty = 6, nobase = 7 }
+local STATE_RANK = { buy = 0, slow = 1, season = 2, unscanned = 3, none = 4, empty = 5, nobase = 6 }
 local function buyable(r) return r and (r.state == "buy" or r.state == "slow") end
--- can be bought by hand: also "재고 충분" (cheap enough, you just already hold days' worth) and
--- "시즌 매수" (over today's cap, under the season-start guess)
+-- can be bought by hand: also "시즌 매수" (over today's cap, under the season-start guess)
 local function purchasable(r)
-  return buyable(r) or (r and ((r.state == "stocked" and r.refQty) or (r.state == "season" and r.seasonQty)))
+  return buyable(r) or (r and r.state == "season" and r.seasonQty)
 end
 local function suggestedQty(r)
   if buyable(r) then return r.qty end
   if r and r.state == "season" then return r.seasonQty end
-  if purchasable(r) then return r.refQty end
+end
+
+-- what you hold, as days of your sales: grey, yellow from 보유경고 (holdWarn) (hard to sell it all at once)
+local function heldText(r, long)
+  if not r.heldDays or r.heldDays < 1 then return nil end
+  local warn = r.heldDays >= (mdb().holdWarn or 30)
+  local t = long and string.format("보유 %s개%s = %.0f일치", BreakUpLargeNumbers(r.held), r.heldTSM and " (TSM 전체 캐릭터)" or "", r.heldDays)
+    or string.format("보유%.0f일", r.heldDays)
+  if long and warn then t = t .. " — 한꺼번에 팔기 어려울 수 있습니다" end
+  return warn and color("e0b54a", t) or grey(t)
 end
 local function category(id)
   local it = ((WowMarketData or {}).items or {})[id]
@@ -521,7 +517,7 @@ function M.StartPurchase()
   if pending then return end
   -- a season buy is checked against the season-start guess, not today's usual price
   local season = r.state == "season"
-  pending = { id = r.id, qty = qty, expectedUnit = r.avg or (season and r.seasonAvg) or r.refAvg,
+  pending = { id = r.id, qty = qty, expectedUnit = r.avg or (season and r.seasonAvg),
     maxBuy = season and r.seasonMax or r.maxBuy, unitValue = season and r.seasonTop * (1 - ns.AH_CUT) or r.unitValue,
     season = season, base = (inventoryCount(r.id)) }
   C_AuctionHouse.StartCommoditiesPurchase(r.id, qty)
@@ -609,7 +605,6 @@ local STATE_TEXT = {
   buy = color("19c37d", "매수"),
   slow = color("e0b54a", "판매 느림"),
   unscanned = grey("조회 전"),
-  stocked = color("9fb3c8", "재고 충분"),
   season = color("5fa8e8", "시즌 매수"),
   none = grey("상한 초과"),
   empty = grey("매물 없음"),
@@ -627,6 +622,8 @@ local function rowValues(r)
   if r.state == "unscanned" and skipped[r.id] then v.state = grey("건너뜀") end
   v.name = nameText(r)
   if r.viaProcess then v.name = v.name .. " " .. color("d9824b", (ns.processWord(r.id))) end
+  local h = heldText(r)
+  if h then v.name = v.name .. " " .. h end
   v.maxBuy = fmtG(r.maxBuy)
   v.sellRef = r.bookCapped and color("e0b54a", fmtG(r.sellRef)) or fmtG(r.sellRef) -- yellow: capped by remaining listings
   if r.perDay and r.perDay > 0 then
@@ -642,11 +639,6 @@ local function rowValues(r)
     v.avg = fmtG(r.avg)
     v.profit = g("+" .. fmtG(r.profit))
     v.roi = g(string.format("%.0f%%", r.roi * 100))
-  elseif r.state == "stocked" then
-    v.qty = grey("0")
-    v.avg = r.refAvg and fmtG(r.refAvg) or (r.min and fmtG(r.min) or "")
-    -- what buying the usual amount would return (blue-grey: you don't need more right now)
-    v.roi = r.refRoi and color("9fb3c8", string.format("%.0f%%", r.refRoi * 100)) or ""
   elseif r.state == "season" then
     -- blue: the numbers are against the season-start guess, not today's usual price
     local b = function(s) return color("5fa8e8", s) end
@@ -754,10 +746,6 @@ function M.UpdateBuyBox()
   local qty = tonumber(frame.qtyBox:GetText())
   local lines = {}
   if purchasable(r) and qty and qty > 0 then
-    if r.state == "stocked" then
-      lines[#lines + 1] = color("9fb3c8", string.format("재고 충분: 이미 %s개 보유%s — %d일치 %s개를 채웠습니다. 더 사면 팔리는 데 그만큼 더 걸립니다.",
-        BreakUpLargeNumbers(r.held), r.heldTSM and " (TSM 전체 캐릭터)" or "", mdb().days, BreakUpLargeNumbers(r.fullCap)))
-    end
     local total = costFor(r.id, qty)
     if total then
       local avg = total / qty
@@ -787,11 +775,9 @@ function M.UpdateBuyBox()
       lines[#lines + 1] = color("e5604f", "불러온 매물이 이 수량보다 적습니다")
       fb.button:Disable()
     end
+    local h = heldText(r, true)
+    if h then lines[#lines + 1] = h end
     local notes = {}
-    if r.held and r.held > 0 and r.state ~= "stocked" then
-      notes[#notes + 1] = string.format("보유 %s개%s 제외 (%d일치 %s개 중)", BreakUpLargeNumbers(r.held),
-        r.heldTSM and " (TSM 전체 캐릭터)" or "", mdb().days, BreakUpLargeNumbers(r.fullCap))
-    end
     if r.unknownSales then
       notes[#notes + 1] = color("e0b54a", "판매량 정보 없음 — 올라온 물량의 10%까지만")
     else
@@ -819,10 +805,6 @@ function M.UpdateBuyBox()
     lines[#lines + 1] = grey(r.state == "unscanned" and "조회 중입니다…"
       or r.state == "nobase" and "매수 기준이 없습니다 (기록·TSM 데이터 없음)."
       or r.state == "empty" and "지금 매물이 없습니다."
-      or r.state == "stocked" and string.format("이미 %s개 보유 — %d일치 %s개를 채웠습니다%s.", BreakUpLargeNumbers(r.held),
-        mdb().days, BreakUpLargeNumbers(r.fullCap), r.heldTSM and " (TSM 전체 캐릭터)" or "")
-        .. (r.refRoi and string.format("\n더 산다면: %s개 평균 %s → 순익률 %.0f%% (평소가 %s 기준)",
-          BreakUpLargeNumbers(r.fullCap), fmtG(r.refAvg), r.refRoi * 100, fmtG(r.sellRef)) or "")
       or string.format("지금 최저가 %s가 매수 상한 %s보다 비쌉니다.", fmtG(r.min), fmtG(r.maxBuy)))
   end
   fb.detail:SetText(table.concat(lines, "\n"))
@@ -1622,9 +1604,9 @@ local function buildFrame()
   frame.seasonNetBox:SetPoint("LEFT", l6, "RIGHT", 6, 0)
   local l2 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
   l2:SetPoint("LEFT", frame.seasonNetBox, "RIGHT", 10, 0)
-  l2:SetText("재고일")
-  frame.daysBox = numberBox(bv, 28, cfg.days, function(v)
-    if v and v >= 1 and v <= 60 then mdb().days = v reanalyzeAll() M.Refresh() end
+  l2:SetText("보유경고")
+  frame.daysBox = numberBox(bv, 28, cfg.holdWarn, function(v)
+    if v and v >= 1 and v <= 365 then mdb().holdWarn = v M.Refresh() end
   end)
   frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 6, 0)
   local l4 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -1643,7 +1625,7 @@ local function buildFrame()
   frame.minBox:SetPoint("LEFT", l5, "RIGHT", 6, 0)
   for _, w in ipairs({ { l1, "목표 순익: 평소가에 되팔 때 수수료 빼고 남겨야 할 %" },
                        { l6, "시즌 매수 목표 순익: 시즌 예상가에 팔 때 수수료 빼고 남겨야 할 %. 몇 달 들고 가고 예상가도 추정이라 일반보다 높게 (기본 30)" },
-                       { l2, "며칠 안에 팔 수 있는 만큼만 살지" },
+                       { l2, "보유량이 내 판매량(하루 판매 × 점유%)으로 이 일수 이상이면 이름 옆 '보유N일'을 노란색으로 (기본 30). 보유량은 살 수량을 줄이지 않습니다" },
                        { l4, "지역 하루 판매량 중 내가 가져갈 수 있다고 볼 몫 (다른 판매자와 나눠 팔기 때문)" },
                        { l5, "하루 판매량이 이보다 적으면 '판매 느림'으로 내려 보내고, 절반도 안 되면 목록에서 숨기고 조회도 하지 않습니다" } }) do
     local hit = CreateFrame("Frame", nil, bv)
