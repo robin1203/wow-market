@@ -3,10 +3,11 @@
 ## Notes: 시세판의 매수 기준을 툴팁과 경매장 옆 패널에 표시합니다.
 ## Version: 1.0.0
 ## SavedVariables: WowMarketDB
-## OptionalDeps: TradeSkillMaster, Auctionator, Blizzard_AuctionHouseUI
+## OptionalDeps: TradeSkillMaster, Auctionator, CraftSim, Blizzard_AuctionHouseUI
 
 Data.lua
 Yields.lua
 Season.lua
 Core.lua
 Market.lua
+CraftSimBridge.lua
