@@ -9,7 +9,7 @@
 --   sell value  = usual lowest price (14-day median of the cheapest listing) × 0.95
 --                 or, for ore with recorded prospecting yields, the processing value if higher
 --   max buy     = sell value / (1 + target net margin)
---   buy         = every listed unit at or below max buy, capped at daily sales × days of stock
+--   buy         = every listed unit at or below max buy (no quantity limit)
 --                 minus what you already hold (TSM all characters + warband bank)
 --   profit      = units × sell value − cost
 
@@ -26,7 +26,6 @@ local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseS
 -- items selling under half of minDaily are hidden from the buy list and never scanned
 local MDEFAULTS = { net = 10, seasonNet = 30, days = 3, holdWarn = 30, process = true, duration = 2, share = 25, minDaily = 50 }
 local HIDE_BELOW = 0.5
-local UNKNOWN_SALES_SHARE = 0.10 -- buy cap when daily sales are unknown: 10% of what is listed
 local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much to be recommended
 -- [다시 조회] skips items whose latest collected lowest price is this far above max buy (they are
 -- almost surely not a buy). Only when the collected data is fresh; picking a skipped item scans it.
@@ -65,7 +64,7 @@ local function gold(c)
 end
 
 -- ------------------------------------------------------------------ what you already hold
--- The buy cap is "days of stock you can sell", so units you already own count against it.
+-- Shown as days of your sales next to the name (보유N일); it does not limit the quantity.
 -- TSM (all characters: bags, bank, mail, auctions) + warband bank; without TSM this character only.
 local function inventoryCount(id)
   local ok, withWarband = pcall(C_Item.GetItemCount, id, true, false, true, true)
@@ -160,34 +159,24 @@ local function analyze(id)
 
   local perDay = ns.tsmValue("DBRegionSoldPerDay", id) or it.sd
   local myPerDay = perDay and perDay > 0 and perDay * cfg.share / 100 or nil -- what you can sell per day
-  local cap
-  if myPerDay then
-    cap = math.max(1, math.floor(myPerDay * cfg.days))
-  else
-    -- no idea how fast it sells: don't buy more than a tenth of what is listed
-    cap = math.max(1, math.floor((L.total or 0) * UNKNOWN_SALES_SHARE))
-    r.unknownSales = true
-  end
-  r.fullCap = cap
+  -- No quantity limit: everything listed under the cap is counted. How long it takes to sell is
+  -- shown instead (buy box: days at your share of daily sales; name: days' worth already held).
+  r.unknownSales = not myPerDay
   -- what you already hold doesn't reduce the quantity (stocking up for the season is deliberate);
   -- it is shown as days' worth of your sales instead, yellow from 보유경고 (holdWarn)
   r.held, r.heldTSM = held(id)
   r.heldDays = (myPerDay and r.held > 0) and (r.held / myPerDay) or nil
-  -- units at or below `limit`, capped; returns quantity, cost, and how many were below the limit
+  -- all units at or below `limit`; returns quantity, cost
   local function take(limit)
-    local q, cost, below = 0, 0, 0
+    local q, cost = 0, 0
     for _, lot in ipairs(L.lots) do
       if lot[1] > limit then break end
-      below = below + lot[2]
-      local n = math.min(lot[2], cap - q)
-      if n > 0 then
-        q = q + n
-        cost = cost + n * lot[1]
-      end
+      q = q + lot[2]
+      cost = cost + lot[2] * lot[1]
     end
-    return q, cost, below
+    return q, cost
   end
-  local q, cost, below = take(maxBuy)
+  local q, cost = take(maxBuy)
 
   -- You resell against whatever is still listed after your purchase. If one more day of sales
   -- beyond your units already reaches a price below the usual price, that is the realistic
@@ -211,7 +200,7 @@ local function analyze(id)
         unitValue = sellRef * (1 - ns.AH_CUT)
         maxBuy = math.floor(unitValue / (1 + net))
         r.sellRef, r.unitValue, r.maxBuy = sellRef, unitValue, maxBuy
-        q, cost, below = take(maxBuy)
+        q, cost = take(maxBuy)
       end
     end
   end
@@ -222,7 +211,6 @@ local function analyze(id)
   r.avg = q > 0 and cost / q or nil
   r.profit = q > 0 and (q * unitValue - cost) or 0
   r.roi = r.avg and (unitValue / r.avg - 1) or nil
-  r.capped = cap and below > q
   r.perDay = perDay
   r.daysToSell = (myPerDay and q > 0) and (q / myPerDay) or nil
   r.more = (not L.full) and L.lots[#L.lots] and L.lots[#L.lots][1] <= maxBuy
@@ -234,7 +222,7 @@ local function analyze(id)
 
   -- Season stock-up: too dear against today's usual price, but cheap against the season-start guess
   -- (Season.lua from your last-season trades: the price you traded at early last season, else usual × ratio).
-  -- Own net target (시즌%), quantity up to days' worth like a normal buy.
+  -- Own net target (시즌%), every unit listed under the season cap.
   local S = WowMarketSeason
   local se = S and S.items and S.items[id]
   local top = se and (se[3] or sellRef * se[1])
@@ -244,9 +232,8 @@ local function analyze(id)
     r.seasonMax = seasonMax
     local sq, sc = 0, 0
     for _, lot in ipairs(L.lots) do
-      if lot[1] > seasonMax or sq >= r.fullCap then break end
-      local n = math.min(lot[2], r.fullCap - sq)
-      sq, sc = sq + n, sc + n * lot[1]
+      if lot[1] > seasonMax then break end
+      sq, sc = sq + lot[2], sc + lot[2] * lot[1]
     end
     if sq > 0 then
       r.seasonQty, r.seasonAvg = sq, sc / sq
@@ -635,7 +622,7 @@ local function rowValues(r)
   if buyable(r) then
     local slow = r.state == "slow"
     local g = slow and grey or function(s) return color("19c37d", s) end
-    v.qty = BreakUpLargeNumbers(r.qty) .. (r.unknownSales and color("e0b54a", "?") or (r.capped and grey("*") or ""))
+    v.qty = BreakUpLargeNumbers(r.qty) .. (r.unknownSales and color("e0b54a", "?") or "")
     v.avg = fmtG(r.avg)
     v.profit = g("+" .. fmtG(r.profit))
     v.roi = g(string.format("%.0f%%", r.roi * 100))
@@ -779,7 +766,7 @@ function M.UpdateBuyBox()
     if h then lines[#lines + 1] = h end
     local notes = {}
     if r.unknownSales then
-      notes[#notes + 1] = color("e0b54a", "판매량 정보 없음 — 올라온 물량의 10%까지만")
+      notes[#notes + 1] = color("e0b54a", "판매량 정보 없음 — 다 팔리는 데 얼마나 걸릴지 모릅니다")
     else
       local cfg = mdb()
       local mine = r.perDay * cfg.share / 100
