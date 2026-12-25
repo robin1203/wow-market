@@ -221,13 +221,13 @@ local function analyze(id)
   end
 
   -- Season stock-up: too dear against today's usual price, but cheap against the season-start guess
-  -- (Season.lua from your last-season trades: the price you traded at early last season, else usual × ratio).
+  -- (Season.lua: the market price or your own trades early last season, else usual × ratio).
   -- Own net target (시즌%), every unit listed under the season cap.
   local S = WowMarketSeason
   local se = S and S.items and S.items[id]
   local top = se and (se[3] or sellRef * se[1])
   if top and top > sellRef * 1.05 then
-    r.seasonTop, r.seasonOwn = top, se[3] ~= nil
+    r.seasonTop, r.seasonBasis = top, ns.seasonBasis(se)
     local seasonMax = math.floor(top * (1 - ns.AH_CUT) / (1 + cfg.seasonNet / 100))
     r.seasonMax = seasonMax
     local sq, sc = 0, 0
@@ -743,8 +743,8 @@ function M.UpdateBuyBox()
         local over = avg > r.seasonMax
         lines[#lines + 1] = (over and color("e5604f", "평균이 시즌 기준 상한을 넘습니다")
             or color("5fa8e8", string.format("시즌에 팔면 %s (%+.0f%%)", money(qty * sv - total), (sv / avg - 1) * 100)))
-          .. grey(string.format("   시즌 예상 ~%s%s · 시즌 상한 %s", fmtG(r.seasonTop),
-            r.seasonOwn and " (지난 시즌 초 내 거래가)" or "", fmtG(r.seasonMax)))
+          .. grey(string.format("   시즌 예상 ~%s (%s) · 시즌 상한 %s", fmtG(r.seasonTop),
+            r.seasonBasis, fmtG(r.seasonMax)))
         lines[#lines + 1] = color("e0b54a", string.format("지금 평소가 %s 기준으로는 상한(%s) 초과 — 시즌까지 들고 갈 물량입니다",
           fmtG(r.sellRef), fmtG(r.maxBuy)))
       else
@@ -753,7 +753,7 @@ function M.UpdateBuyBox()
           .. grey(string.format("   상한 %s · 평소가 %s", fmtG(r.maxBuy), fmtG(r.sellRef)))
         if r.seasonTop then
           lines[#lines + 1] = color("5fa8e8", string.format("시즌 예상 ~%s에 팔면 %+.0f%%", fmtG(r.seasonTop),
-            (r.seasonTop * (1 - ns.AH_CUT) / avg - 1) * 100))
+            (r.seasonTop * (1 - ns.AH_CUT) / avg - 1) * 100)) .. grey(" (" .. r.seasonBasis .. ")")
         end
       end
       fb.button:SetEnabled(not pending and total <= GetMoney())
@@ -1110,19 +1110,19 @@ function M.UpdateSellBox()
     lines[1] = grey(s.state == "unscanned" and "아직 조회 전입니다. [다시 조회]를 누르세요." or "판매 기준이 없습니다 (기록·TSM 데이터 없음).")
     sb.button:SetEnabled(s.state == "nobase" and not posting)
   else
-    -- reference prices in one line; the season guess (Season.lua, from your last-season trades)
+    -- reference prices in one line; the season guess (Season.lua)
     -- is appended only when last season actually rose
     local ref = grey(string.format("평소 %s · 판매 적기 %s 이상 · 하한 %s", fmtG(s.usual), fmtG(s.sellLine),
       (s.floor and s.floor > 0) and fmtG(s.floor) or "–"))
     local S = WowMarketSeason
     local se = S and S.items and S.items[s.id]
-    -- your own trades: the price you actually got early last season; otherwise usual × category ratio
+    -- the early-season price itself (market or your trades); otherwise usual × ratio
     local top = se and (se[3] or (s.usual and s.usual * se[1]))
     if top and s.usual and top >= s.usual * 1.05 then
       ref = ref .. grey(" · ") .. color("5fa8e8", string.format("시즌 예상 ~%s", fmtG(top)))
-        .. grey(se[3] and " (지난 시즌 초 내 거래가)" or string.format(" (×%.1f 분류 평균)", se[1]))
+        .. grey(" (" .. ns.seasonBasis(se) .. ")")
     elseif se and se[3] then
-      ref = ref .. grey(string.format(" · 이미 지난 시즌 초(%s) 이상", fmtG(se[3])))
+      ref = ref .. grey(string.format(" · 이미 그 이상 (%s, %s)", ns.seasonBasis(se), fmtG(se[3])))
     end
     if s.alreadyLowest then ref = ref .. color("19c37d", " · 내 매물이 최저가") end
     if not s.tiers or #s.tiers == 0 then ref = "지금 매물 없음 · " .. ref end

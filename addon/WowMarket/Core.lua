@@ -814,6 +814,14 @@ local function judgedPrice(itemID, it, sizeKey)
   return B, src
 end
 
+-- Where a Season.lua entry { multiplier, source, price } comes from, for every label. Decided by the
+-- source, not by the price being there: both 1 (your trades) and 4 (market) carry a price.
+function ns.seasonBasis(se)
+  if se[2] == 4 then return "지난 시즌 초 시장 시세" end
+  if se[2] == 1 then return "지난 시즌 초 내 거래가" end
+  return string.format("평소가 ×%.2f, %s", se[1], se[2] == 3 and "전체 평균" or "분류 평균")
+end
+
 -- Buying, judged exactly like the [사기] list: resell at the usual lowest price (14-day median of the
 -- lowest listing, pulled down by a falling trend) or, for ore/gems with a record, the processing value
 -- — whichever is higher — and keep the 순익% target after the cut. 적극 매수 = 10 points more than
@@ -935,14 +943,14 @@ local function addTooltip(tt, itemID)
       if #plan.sell > 0 then tt:AddLine(grey("  판매: " .. names(plan.sell)), 1, 1, 1, true) end
     end
   end
-  -- season-start guess (Season.lua from scripts/season_ref.py): the price you traded at early last
-  -- season, or the usual price × the category's last-season ratio; % = against today's price
+  -- season-start guess (Season.lua from scripts/season_ref.py): the market price (or the price you
+  -- traded at) early last season, or the usual price × a last-season ratio; % = against today's price
   local S = WowMarketSeason
   local se = S and S.items and S.items[itemID]
   local usual = s.med or (it.cur and it.cur.min)
   local top = se and (se[3] or (usual and usual * se[1]))
   if top then
-    local label = grey(se[3] and "시즌 예상 (지난 시즌 초 내 거래가)" or string.format("시즌 예상 (평소가 × %.2f, 분류 평균)", se[1]))
+    local label = grey("시즌 예상 (" .. ns.seasonBasis(se) .. ")")
     if B and top < B * 1.02 then
       tt:AddDoubleLine(label, grey(se[3] and ("이미 그 이상 (" .. fmtG(top) .. ")") or ("안 오름 (" .. fmtG(top) .. ")")))
     else
