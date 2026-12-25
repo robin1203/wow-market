@@ -6,7 +6,7 @@
 -- purchases from a real click. Nothing is ever bought automatically.
 --
 -- Rule per item (see README "경매장 탭"):
---   sell value  = usual lowest price (14-day median of the cheapest listing) × 0.95
+--   sell value  = usual lowest price (lower of the 14/28-day medians of the cheapest listing) × 0.95
 --                 or, for ore with recorded prospecting yields, the processing value if higher
 --   max buy     = sell value / (1 + target net margin)
 --   buy         = every listed unit at or below max buy (no quantity limit)
@@ -988,7 +988,7 @@ local function sellAnalyze(id, b)
   -- Compare what actually reaches you per unit: the listing price after the 5% cut against the
   -- processing value (gem prices × yields, already after the cut). Prospecting wins only with a
   -- small margin to spare, because it takes time and the gems still have to sell.
-  -- Also compared like for like at the usual and the high (판매 적기) level: ore at its 14-day median / p75
+  -- Also compared like for like at the usual and the high (판매 적기) level: ore at its usual price / p75
   -- against the gems at theirs, so "prospect" vs "wait and sell the ore high" can be told apart.
   local pv = mdb().process and ns.processValue(id) or nil
   if pv then

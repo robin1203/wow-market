@@ -832,7 +832,7 @@ function ns.seasonBasis(se)
   return string.format("평소가 ×%.2f, %s", se[1], se[2] == 3 and "전체 평균" or "분류 평균")
 end
 
--- Buying, judged exactly like the [사기] list: resell at the usual lowest price (14-day median of the
+-- Buying, judged exactly like the [사기] list: resell at the usual lowest price (lower of the 14/28-day medians of the
 -- lowest listing, pulled down by a falling trend) or, for ore/gems with a record, the processing value
 -- — whichever is higher — and keep the 순익% target after the cut. 적극 매수 = 10 points more than
 -- that. Above the buy cap but under the season cap (season-start guess with 시즌%) = 시즌 매수.

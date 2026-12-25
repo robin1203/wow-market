@@ -645,7 +645,7 @@
   }
 
   // The 매수 line: nets RULES.buyNet after the AH cut when resold at the usual price (falling trend applied).
-  // Usual price = the 14-day median for the chosen size; until that exists (first 2 days),
+  // Usual price = the lower of the 14- and 28-day medians for the chosen size; until that exists (first 2 days),
   // the median of the drawn series stands in.
   function targetLine(id, ss) {
     const sg = state.signals?.items?.[id];
@@ -773,7 +773,7 @@
     $('dlgStats').innerHTML = [
       box(`지금 ${sz.long}`, fmtG(sig.B ?? L(sz.key))),
       box('평소보다', sig.vsMed == null ? '–' : `<span class="${sig.vsMed < 0 ? 'c-buy' : 'c-high'}">${fmtPct(sig.vsMed)}</span>`),
-      box('평소가에 되팔면', sig.resell == null ? '–' : `<span class="${sig.resell > 0 ? 'c-buy' : 'c-high'}">${fmtPct(sig.resell)}</span>`, '지금 사서 평소 가격(14일 중앙값)에 팔 때 수수료 5% 뺀 순이익'),
+      box('평소가에 되팔면', sig.resell == null ? '–' : `<span class="${sig.resell > 0 ? 'c-buy' : 'c-high'}">${fmtPct(sig.resell)}</span>`, '지금 사서 평소 가격(14일·28일 중앙값 중 낮은 값)에 팔 때 수수료 5% 뺀 순이익'),
       box('최저가 / 시장가', `${fmtG(L('min'))} / ${fmtG(L('mv'))}`, '시장가 = 가장 싼 15~30% 물량의 평균'),
       box('500 / 1천 / 5천개 평균', `${fmtG(L('p500'))} / ${fmtG(L('p1000'))} / ${fmtG(L('p5000'))}`, '싼 것부터 그 수량만큼 살 때의 평균 단가'),
       box(`${range.label} 최저 / 최고`, `${fmtG(lo)} / ${fmtG(hi)}`),

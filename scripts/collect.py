@@ -308,8 +308,9 @@ def build_signals(data_dir, now_ts):
     """Price bands per item and purchase size, shared by the site and an in-game addon.
 
     For each price measure (min and the cost of buying 500/1000/5000 units) over the last
-    14 days: median (= usual price) and the 10/25/75/90th percentiles. The buy thresholds are
-    derived from these in the site so the rules can change without re-collecting.
+    14 days: the 10/25/75/90th percentiles, plus the usual price `med` = the lower of the 14-day and
+    28-day medians, so that a price spike of a week or so does not pass for the usual price. The buy
+    thresholds are derived from these in the site so the rules can change without re-collecting.
     Trend = 7-day median / 28-day median of p500 (below 1 = prices drifting down).
     """
     hourly_dir = os.path.join(data_dir, "hourly")
@@ -346,9 +347,10 @@ def build_signals(data_dir, now_ts):
             win = sorted(v for t, v in pts if t >= since_win)
             if len(win) < MIN_SIGNAL_SNAPS:
                 continue
+            usual = min(percentile(win, 0.50), percentile(sorted(v for _, v in pts), 0.50))
             entry["bands"][k] = {
                 "p10": percentile(win, 0.10), "p25": percentile(win, 0.25),
-                "med": percentile(win, 0.50),
+                "med": usual,
                 "p75": percentile(win, 0.75), "p90": percentile(win, 0.90),
                 "n": len(win),
             }
