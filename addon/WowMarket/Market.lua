@@ -23,8 +23,10 @@ local SORTS = { { sortOrder = (Enum.AuctionHouseSortOrder and Enum.AuctionHouseS
 -- share: the part of region-wide daily sales you can expect to capture (you compete with other sellers)
 -- minDaily: items selling fewer units per day than this are "판매 느림" and ranked below real buys
 -- seasonNet: target return for 시즌 매수 (held for months, priced off a one-season guess → higher bar)
+-- holdNet: [재고] keeps an item for the season when the season guess beats selling now by this much.
+--   Separate from seasonNet: a high bar for buying more must not turn into "sell what you have"
 -- items selling under half of minDaily are hidden from the buy list and never scanned
-local MDEFAULTS = { net = 10, seasonNet = 30, days = 3, holdWarn = 30, process = true, duration = 2, share = 25, minDaily = 50 }
+local MDEFAULTS = { net = 10, seasonNet = 30, holdNet = 30, days = 3, holdWarn = 30, process = true, duration = 2, share = 25, minDaily = 50 }
 local HIDE_BELOW = 0.5
 local PROCESS_MARGIN = 0.03      -- prospecting must beat selling by this much to be recommended
 -- [다시 조회] skips items whose latest collected lowest price is this far above max buy (they are
@@ -1401,10 +1403,11 @@ end
 -- Every tracked item you own on all characters (TSM + warband bank): what it is worth, how long it
 -- takes to sell at your share of the daily sales, and whether to sell now or keep it.
 --   now     = the newest lowest listing after the cut, or the processing value when that is higher
---   season  = the season-start guess after the cut beats `now` by 시즌% or more -> 시즌까지 보유
+--   season  = the season-start guess after the cut beats `now` by 보유% or more -> 시즌까지 보유
+--             (too much to sell at once and dear right now -> split: sell part of it already)
 --   process = processing beats selling as it is
 --   sell    = the lowest listing is at the 판매 적기 line (14-day p75); or at the usual price when there
---             is nothing to wait for (falling trend, or the season guess is not above it)
+--             is nothing to wait for (the season guess is not above it; without a guess, a falling trend)
 --   split   = takes 보유경고 days or more to sell and the price is not at its low end: start now
 --   wait    = none of these: sell when the price rises
 local TCOLS = {
@@ -1459,13 +1462,16 @@ local function stockAnalyze(id, n, viaTSM)
   s.seasonTop = se and (se[3] or s.usual * se[1]) or nil
   s.seasonBasis = se and ns.seasonBasis(se) or nil
   s.seasonGain = s.seasonTop and s.seasonTop * keep / best - 1 or nil
-  if s.seasonGain and s.seasonGain >= cfg.seasonNet / 100 then
-    s.state = "season"
+  if s.seasonGain and s.seasonGain >= cfg.holdNet / 100 then
+    s.partial = s.now and s.now >= s.sellLine and s.days and s.days >= cfg.holdWarn or false
+    s.state = s.partial and "split" or "season"
   elseif s.pv and s.pv > price * keep * (1 + PROCESS_MARGIN) then
     s.state, s.procWord = "process", (ns.processWord(id))
   elseif not s.now then
     s.state = "wait" -- nothing listed that we know of: no price to judge
-  elseif s.now >= s.sellLine or (s.now >= s.usual and (s.falling or (s.seasonTop and s.seasonTop <= s.now))) then
+  elseif s.now >= s.sellLine then
+    s.state = "sell"
+  elseif s.now >= s.usual and ((s.seasonTop and s.seasonTop <= s.now) or (not s.seasonTop and s.falling)) then
     s.state = "sell"
   elseif s.days and s.days >= cfg.holdWarn and s.now >= s.low then
     s.state = "split"
@@ -1532,11 +1538,14 @@ function M.UpdateStockBox()
   elseif s.state == "sell" then
     if s.now >= s.sellLine then
       why = string.format("최저가 %s가 판매 적기 %s 이상입니다", fmtG(s.now), fmtG(s.sellLine))
-    elseif s.falling then
+    elseif not s.seasonTop then
       why = "하락 추세이고 지금 평소가 이상이라 기다릴 이유가 적습니다"
     else
       why = string.format("시즌 예상(%s)이 지금보다 높지 않고 지금 평소가 이상입니다", fmtG(s.seasonTop))
     end
+  elseif s.partial then
+    why = string.format("시즌 예상 ~%s(%+.0f%%)이지만 양이 많고 지금도 비쌉니다 — 일부는 지금, 나머지는 시즌에",
+      fmtG(s.seasonTop), s.seasonGain * 100)
   elseif s.state == "split" then
     why = string.format("다 파는 데 %d일 넘게 걸려 지금부터 조금씩 파는 편이 낫습니다", cfg.holdWarn)
   elseif s.state == "wait" then
@@ -2080,8 +2089,16 @@ local function buildFrame()
   end)
   frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 6, 0)
   hint(l2, "다 파는 데 이 일수 이상 걸리는 재고를 노란색으로 표시하고 '나눠 팔기'를 권합니다 (기본 30). [사기] 목록의 '보유N일'도 같은 기준입니다. 보유량은 살 수량을 줄이지 않습니다")
+  local l7 = tv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l7:SetPoint("LEFT", frame.daysBox, "RIGHT", 10, 0)
+  l7:SetText(color("5fa8e8", "보유%"))
+  frame.holdNetBox = numberBox(tv, 30, cfg.holdNet, function(v)
+    if v and v >= 0 and v <= 500 then mdb().holdNet = v M.Refresh() end
+  end)
+  frame.holdNetBox:SetPoint("LEFT", l7, "RIGHT", 6, 0)
+  hint(l7, "시즌 예상가에 파는 것이 지금 파는 것보다 이만큼 이상 나으면 '시즌까지 보유' (기본 30). 새로 살 때 쓰는 [사기]의 시즌%와는 따로입니다")
   frame.stockSums = tv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  frame.stockSums:SetPoint("LEFT", frame.daysBox, "RIGHT", 16, 0)
+  frame.stockSums:SetPoint("LEFT", frame.holdNetBox, "RIGHT", 12, 0)
   local tl = buildTable(tv, TCOLS, trows, function(id) M.SelectStock(id) end,
     function(delta) toffset = math.max(0, toffset - delta * 3) end)
   frame.stockEmpty = tv:CreateFontString(nil, "OVERLAY", "GameFontDisable")
