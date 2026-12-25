@@ -1644,7 +1644,7 @@ local function buildFrame()
     catBtn:SetText(n > 0 and string.format("분류 -%d", n) or "분류")
   end
   catLabel()
-  local CAT_ORDER = { "광석", "보석", "부산물", "약초", "영약", "물약", "음식", "티끌", "기타" }
+  local CAT_ORDER = { "광석", "보석", "세공 보석", "부산물", "약초", "영약", "물약", "음식", "티끌", "기타" }
   catBtn:SetScript("OnClick", function(self)
     local present, seen = {}, {}
     for _, it in pairs((WowMarketData or {}).items or {}) do
