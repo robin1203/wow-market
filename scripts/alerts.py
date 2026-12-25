@@ -1,9 +1,12 @@
 """Discord alert when items newly enter the buy zone.
 
-Uses the same rule as the site (assets/app.js signalFor) and the addon (Core.lua evaluate):
-  strong = min(p10, median * 0.95 / 1.10) * trend_adj
-  buy    = max(p25 * trend_adj, strong)
-where trend_adj = 7d/28d trend when it is below 0.97, else 1.
+Grades prices like the site (assets/app.js signalFor) and the addon (Core.lua judgeBuy), with
+usual = median * min(1, 7d/28d trend):
+  매수      price <= usual * 0.95 / 1.10
+  적극 매수  price <= usual * 0.95 / 1.20
+When to notify is a separate choice, so that alerts stay rare:
+  strong = 매수 or better, and also among the cheapest 10% of the last 14 days
+  buy    = any 매수
 
 Environment (all optional; without DISCORD_WEBHOOK_URL nothing is sent):
   DISCORD_WEBHOOK_URL   Discord channel webhook
@@ -16,17 +19,18 @@ import os
 import urllib.request
 
 AH_CUT = 0.05
-STRONG_NET = 0.10
-TREND_FLOOR = 0.97
+BUY_NET = 0.10
+STRONG_NET = 0.20
 SIZE_LABEL = {"min": "최저가", "p500": "500개 평균", "p1000": "1,000개 평균", "p5000": "5,000개 평균"}
-LEVEL_LABEL = {"strong": "🟢 적극 매수", "buy": "🟩 매수"}
+GRADE_LABEL = {"strong": "🟢 적극 매수", "buy": "🟩 매수"}
 
 
 def classify(band, price, trend):
-    adj = trend if trend is not None and trend < TREND_FLOOR else 1
-    strong = min(band["p10"], band["med"] * (1 - AH_CUT) / (1 + STRONG_NET)) * adj
-    buy = max(band["p25"] * adj, strong)
-    if price <= strong:
+    """(alert level, 적극 매수 cap, 매수 cap)"""
+    adj = min(1, trend) if trend is not None else 1
+    net = band["med"] * adj * (1 - AH_CUT)
+    strong, buy = net / (1 + STRONG_NET), net / (1 + BUY_NET)
+    if price <= min(band["p10"] * adj, buy):
         key = "strong"
     elif price <= buy:
         key = "buy"
@@ -70,7 +74,8 @@ def build_alerts(items, signals, latest, prev_state, size="p1000", levels=("stro
             if prev_state.get(sid) not in levels:
                 it = names.get(int(sid), {})
                 fresh.append({
-                    "id": int(sid), "name": it.get("name", sid), "rank": it.get("rank"), "key": key,
+                    "id": int(sid), "name": it.get("name", sid), "rank": it.get("rank"),
+                    "grade": "strong" if price <= strong else "buy",
                     "price": price, "med": band["med"], "strong": strong, "buy": buy,
                     "vs": price / band["med"] - 1,
                 })
@@ -82,8 +87,8 @@ def format_message(alerts, size, site_url=None):
     lines = [f"**시세판 매수 알림** · {SIZE_LABEL.get(size, size)} 기준"]
     for a in alerts[:15]:
         q = f" {'◆' * a['rank']}" if a.get("rank") else ""
-        lines.append(f"{LEVEL_LABEL[a['key']]} **{a['name']}{q}** {gold(a['price'])} "
-                     f"(평소 {gold(a['med'])}, {a['vs'] * 100:+.1f}%) · 적극 ≤ {gold(a['strong'])}")
+        lines.append(f"{GRADE_LABEL[a['grade']]} **{a['name']}{q}** {gold(a['price'])} "
+                     f"(평소 {gold(a['med'])}, {a['vs'] * 100:+.1f}%) · 매수 ≤ {gold(a['buy'])}")
     if len(alerts) > 15:
         lines.append(f"…외 {len(alerts) - 15}개")
     if site_url:

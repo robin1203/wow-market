@@ -173,6 +173,16 @@ local function tsmValue(source, itemID)
   return nil
 end
 
+-- Units sold per day in the region. TSM only counts sales of its own users and the collector only
+-- sees listings that disappeared between hourly snapshots: both miss sales, so the larger one is
+-- used. Returns value, TSM's, the collector's (nil when unknown).
+local function soldPerDay(itemID)
+  local t = tsmValue("DBRegionSoldPerDay", itemID)
+  local it = item(itemID)
+  local c = it and it.sd and it.sd > 0 and it.sd or nil
+  return (t and c) and math.max(t, c) or t or c, t, c
+end
+
 -- What the units you hold cost you. TSM SmartAvgBuy = average of your most recent purchases that
 -- add up to what you currently own (i.e. the cost of your current stock). If there is none (you
 -- hold none, or TSM has no matching purchases) fall back to AvgBuy = average of all recorded
@@ -826,7 +836,8 @@ end
 -- lowest listing, pulled down by a falling trend) or, for ore/gems with a record, the processing value
 -- — whichever is higher — and keep the 순익% target after the cut. 적극 매수 = 10 points more than
 -- that. Above the buy cap but under the season cap (season-start guess with 시즌%) = 시즌 매수.
--- Replaces the band-percentile key from evaluate(); the website keeps the percentile rule.
+-- Replaces the band-percentile key from evaluate(). The website (app.js signalFor) uses the same caps,
+-- without the processing value and the season.
 local STRONG_EXTRA = 0.10
 local function judgeBuy(itemID, it, s)
   if not s.med then return s end
@@ -1101,9 +1112,11 @@ local function buildPanel()
     end
     local myBuy, smart = myCost(itemID)
     if myBuy and #t < #self.lines then t[#t + 1] = myCostLabel(smart) .. " " .. color("b28cff", fmtG(myBuy)) end
-    local perDay = tsmValue("DBRegionSoldPerDay", itemID)
+    local perDay, viaTSM, viaUs = soldPerDay(itemID)
     if perDay and #t < #self.lines then
-      t[#t + 1] = grey("지역 하루 판매 (TSM) ") .. BreakUpLargeNumbers(math.floor(perDay + 0.5)) .. grey("개")
+      t[#t + 1] = grey("지역 하루 판매 ") .. BreakUpLargeNumbers(math.floor(perDay + 0.5)) .. grey("개")
+        .. grey(string.format("  (TSM %s · 시세판 %s)", viaTSM and BreakUpLargeNumbers(math.floor(viaTSM + 0.5)) or "–",
+          viaUs and BreakUpLargeNumbers(viaUs) or "–"))
     end
     self:SetLines(t)
   end
@@ -1340,6 +1353,8 @@ ns.unitPrice = unitPrice
 ns.MIN_CRAFT_SAMPLE = MIN_CRAFT_SAMPLE
 ns.captureCommodity = captureCommodity
 ns.tsmValue = tsmValue
+ns.soldPerDay = soldPerDay
+ns.latestMin = latestMin
 ns.myCost = myCost
 ns.fmtG = fmtG
 ns.fmtPct = fmtPct

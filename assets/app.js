@@ -34,11 +34,14 @@
   ];
   // signal rules (see README "매수 신호")
   const RULES = {
-    strongNet: 0.10,     // 적극 매수: 평소가에 되팔아도 수수료 빼고 10% 이상 남는 가격
-    targetNet: 0.15,     // 차트의 빨간 선: 평소가에 되팔아 수수료 빼고 15% 남는 매수가
+    // same rule as the addon's [사기] list (Core.lua judgeBuy): usual price, lowered by a falling trend,
+    // minus the 5% cut, must still leave this much
+    buyNet: 0.10,        // 매수
+    strongNet: 0.20,     // 적극 매수
+    swingNet: 0.15,      // 되팔기 후보: 싼 때 사서 평소가에 팔아 수수료 빼고 이만큼 남아야 함
     swingTrend: 0.05,    // 되팔기 후보: 추세(7일/28일 중앙값)가 ±5% 안 = 평소가가 유지됨
     swingMinSold: 100,   // 되팔기 후보: 하루 판매 추정이 이보다 적으면 제외 (모르면 통과)
-    trendFloor: 0.97,    // 7일/28일 중앙값이 이보다 낮으면 하락 추세로 보고 기준을 낮춤
+    trendFloor: 0.97,    // 7일/28일 중앙값이 이보다 낮으면 하락 추세로 표시 (매수 기준은 1보다 낮으면 항상 반영)
   };
   // Season-start reference (a rough guess, from your own TSM trades): how much higher you traded in
   // the first weeks of the last season than in the late-season month before now.
@@ -201,6 +204,8 @@
   // ---------- buy signal ----------
   // Bands (14-day percentiles per price measure) come from signals.json; the rules live here so they
   // can be tuned without re-collecting.
+  // highest price that still leaves `net` after the AH cut when resold at the usual price
+  const buyCap = (med, adj, net) => (med * adj * (1 - AH_CUT)) / (1 + net);
   function signalFor(id, sizeKey = state.size) {
     const sg = state.signals?.items?.[id];
     const B = latestVal(id, sizeKey);
@@ -212,10 +217,10 @@
     const band = sg.bands?.[sizeKey];
     if (!band) return { ...res, key: sg.bands?.min ? 'thin' : 'na' };
     const trend = sg.trend ?? null;
-    const adj = trend != null && trend < RULES.trendFloor ? trend : 1;
-    const strong = Math.min(band.p10, (band.med * (1 - AH_CUT)) / (1 + RULES.strongNet)) * adj;
-    const buy = Math.max(band.p25 * adj, strong);
-    const high = band.p75;
+    const adj = trend != null ? Math.min(1, trend) : 1;
+    const strong = buyCap(band.med, adj, RULES.strongNet);
+    const buy = buyCap(band.med, adj, RULES.buyNet);
+    const high = Math.max(band.p75, buy); // very jumpy prices: the buy cap can lie above p75
     let key;
     if (B <= strong) key = 'strong';
     else if (B <= buy) key = 'buy';
@@ -245,7 +250,7 @@
     const sold = sg.sold_day ?? null;
     const liquid = sold == null || sold >= RULES.swingMinSold;
     return { margin, low: band.p10, med: band.med, trend, steady, sold, liquid,
-      good: margin >= RULES.targetNet && steady && liquid };
+      good: margin >= RULES.swingNet && steady && liquid };
   }
   function swingWhy(w) {
     const parts = [`14일 중 싼 때(하위 10%, ${fmtG(w.low)})에 사서 평소가 ${fmtG(w.med)}에 되팔면 수수료 빼고 ${fmtPct(w.margin)}`];
@@ -639,22 +644,22 @@
     ];
   }
 
-  // Buy price that nets RULES.targetNet after the AH cut when resold at the usual price.
+  // The 매수 line: nets RULES.buyNet after the AH cut when resold at the usual price (falling trend applied).
   // Usual price = the 14-day median for the chosen size; until that exists (first 2 days),
   // the median of the drawn series stands in.
   function targetLine(id, ss) {
-    const band = state.signals?.items?.[id]?.bands?.[state.size];
-    let med = band?.med, provisional = false;
+    const sg = state.signals?.items?.[id];
+    let med = sg?.bands?.[state.size]?.med, provisional = false;
     if (med == null) {
       const v = ss.data.filter((x) => x != null).sort((a, b) => a - b);
       if (!v.length) return null;
       med = v[Math.floor((v.length - 1) / 2)];
       provisional = true;
     }
-    return { price: (med * (1 - AH_CUT)) / (1 + RULES.targetNet), med, provisional };
+    return { price: buyCap(med, provisional ? 1 : Math.min(1, sg.trend ?? 1), RULES.buyNet), med, provisional };
   }
   function targetSeries(big, tg) {
-    return { label: `${Math.round(RULES.targetNet * 100)}% 이익 매수가${tg.provisional ? ' (임시)' : ''}`,
+    return { label: `매수 상한 (${Math.round(RULES.buyNet * 100)}% 이익)${tg.provisional ? ' (임시)' : ''}`,
       stroke: css('--s-high'), width: big ? 1.2 : 1, points: { show: false }, value: (u, v) => fmtG(v) };
   }
 
@@ -751,11 +756,11 @@
     let guide = '';
     if (sig.band) {
       const trendTxt = sig.trend == null ? '판단 보류 (10일 이상 필요)'
-        : sig.trend < RULES.trendFloor ? `<span class="c-high">하락 추세 (${fmtPct(sig.trend - 1)}) · 기준을 낮춤</span>`
+        : sig.trend < RULES.trendFloor ? `<span class="c-high">하락 추세 (${fmtPct(sig.trend - 1)}) · 매수 기준에 반영</span>`
         : sig.trend > 1.03 ? `<span class="c-buy">상승 추세 (${fmtPct(sig.trend - 1)})</span>` : `보합 (${fmtPct(sig.trend - 1)})`;
       guide = `<div class="dlg-guide">
-        <div class="gl-row"><span class="dot s-strong"></span><span>적극 매수</span><b>${fmtG(sig.strong)} 이하</b><em>14일 하위 10% · 평소가에 되팔아도 수수료 빼고 10%+</em></div>
-        <div class="gl-row"><span class="dot s-buy"></span><span>매수</span><b>${fmtG(sig.buy)} 이하</b><em>14일 하위 25%</em></div>
+        <div class="gl-row"><span class="dot s-strong"></span><span>적극 매수</span><b>${fmtG(sig.strong)} 이하</b><em>평소가에 되팔면 수수료 빼고 20% 이상</em></div>
+        <div class="gl-row"><span class="dot s-buy"></span><span>매수</span><b>${fmtG(sig.buy)} 이하</b><em>평소가에 되팔면 수수료 빼고 10% 이상</em></div>
         <div class="gl-row"><span class="dot s-hold"></span><span>보통</span><b>${fmtG(sig.buy)} ~ ${fmtG(sig.high)}</b><em>평소가(중앙값) ${fmtG(sig.band.med)}</em></div>
         <div class="gl-row"><span class="dot s-sell"></span><span>판매 적기</span><b>최저가 ${fmtG(sig.sellLine)} 이상</b><em>보유분은 이 가격 이상일 때 올리기 (14일 상위 25%)</em></div>
         <div class="gl-meta">기준: <b>${sz.long}</b> · 14일 ${fmtN(sig.band.n)}개 기록 · 추세 ${trendTxt}</div>
@@ -806,8 +811,6 @@
     const data = [s.t, s.min, ss.data];
     const flat = (v) => s.t.map(() => v);
     if (sig.band) {
-      series.push({ label: '매수 기준', stroke: css('--s-buy'), width: 1, dash: [6, 4], value: (u, v) => fmtG(v), points: { show: false } });
-      data.push(flat(sig.buy));
       series.push({ label: '평소가', stroke: css('--faint'), width: 1, dash: [2, 4], value: (u, v) => fmtG(v), points: { show: false } });
       data.push(flat(sig.band.med));
     }

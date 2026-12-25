@@ -146,8 +146,8 @@ local function analyze(id)
   local maxBuy = math.floor(unitValue / (1 + net))
   r.sellRef, r.unitValue, r.maxBuy = sellRef, unitValue, maxBuy
   -- known to sell far too little (under half the minimum): hidden from the list, not scanned
-  local knownPerDay = ns.tsmValue("DBRegionSoldPerDay", id) or it.sd
-  r.lowVolume = knownPerDay and knownPerDay > 0 and knownPerDay < cfg.minDaily * HIDE_BELOW or false
+  local perDay, perDayTSM, perDayUs = ns.soldPerDay(id)
+  r.lowVolume = perDay and perDay < cfg.minDaily * HIDE_BELOW or false
 
   local L = ns.live[id]
   if not L or time() - L.at > ns.LIVE_TTL then
@@ -157,7 +157,6 @@ local function analyze(id)
     return r
   end
 
-  local perDay = ns.tsmValue("DBRegionSoldPerDay", id) or it.sd
   local myPerDay = perDay and perDay > 0 and perDay * cfg.share / 100 or nil -- what you can sell per day
   -- No quantity limit: everything listed under the cap is counted. How long it takes to sell is
   -- shown instead (buy box: days at your share of daily sales; name: days' worth already held).
@@ -211,8 +210,9 @@ local function analyze(id)
   r.avg = q > 0 and cost / q or nil
   r.profit = q > 0 and (q * unitValue - cost) or 0
   r.roi = r.avg and (unitValue / r.avg - 1) or nil
-  r.perDay = perDay
+  r.perDay, r.perDayTSM, r.perDayUs = perDay, perDayTSM, perDayUs
   r.daysToSell = (myPerDay and q > 0) and (q / myPerDay) or nil
+  r.dailyProfit = r.daysToSell and r.profit / math.max(1, r.daysToSell) or nil -- per day while it sells
   r.more = (not L.full) and L.lots[#L.lots] and L.lots[#L.lots][1] <= maxBuy
   if q > 0 then
     r.state = (perDay and perDay > 0 and perDay < cfg.minDaily) and "slow" or "buy"
@@ -295,8 +295,12 @@ local function resort()
     if ra.state == "buy" or ra.state == "slow" then
       -- known sales speed before unknown, then by profit
       if (ra.unknownSales or false) ~= (rb.unknownSales or false) then return not ra.unknownSales end
-      return ra.profit > rb.profit
+      local pa, pb = ra.profit, rb.profit
+      if mdb().sortDaily and not ra.unknownSales then pa, pb = ra.dailyProfit or 0, rb.dailyProfit or 0 end
+      if pa ~= pb then return pa > pb end
+      return a < b
     end
+    if ra.state == "season" and ra.seasonProfit ~= rb.seasonProfit then return ra.seasonProfit > rb.seasonProfit end
     if ra.state == "unscanned" then return (ra.prelim or -9) > (rb.prelim or -9) end
     return a < b
   end)
@@ -624,7 +628,11 @@ local function rowValues(r)
     local g = slow and grey or function(s) return color("19c37d", s) end
     v.qty = BreakUpLargeNumbers(r.qty) .. (r.unknownSales and color("e0b54a", "?") or "")
     v.avg = fmtG(r.avg)
-    v.profit = g("+" .. fmtG(r.profit))
+    if not mdb().sortDaily then
+      v.profit = g("+" .. fmtG(r.profit))
+    else
+      v.profit = r.dailyProfit and g("+" .. fmtG(r.dailyProfit)) or grey("?")
+    end
     v.roi = g(string.format("%.0f%%", r.roi * 100))
   elseif r.state == "season" then
     -- blue: the numbers are against the season-start guess, not today's usual price
@@ -773,6 +781,11 @@ function M.UpdateBuyBox()
       local t = string.format("지역 하루 %s개 × 점유 %d%% → %s개 다 팔리는 데 약 %.1f일",
         BreakUpLargeNumbers(math.floor(r.perDay + 0.5)), cfg.share, BreakUpLargeNumbers(qty), qty / mine)
       notes[#notes + 1] = (qty / mine > cfg.days) and color("e0b54a", t) or t
+      -- the two sources disagree a lot: say so (the larger one is used)
+      local a, b = r.perDayTSM, r.perDayUs
+      if a and b and math.max(a, b) >= 2 * math.min(a, b) then
+        notes[#notes + 1] = string.format("판매량 TSM %s · 시세판 %s 중 큰 값", BreakUpLargeNumbers(math.floor(a + 0.5)), BreakUpLargeNumbers(b))
+      end
       if r.state == "slow" then
         notes[#notes + 1] = color("e0b54a", string.format("하루 판매가 최소 기준 %d개보다 적음", cfg.minDaily))
       end
@@ -904,7 +917,7 @@ local function sellAnalyze(id, b)
   }
   s.myBuy, s.myBuySmart = ns.myCost(id)
   s.breakeven = s.myBuy and math.ceil(s.myBuy / (1 - ns.AH_CUT)) or nil
-  s.perDay = ns.tsmValue("DBRegionSoldPerDay", id) or (it and it.sd)
+  s.perDay = ns.soldPerDay(id)
   if not it or not it.b or not it.b.min then
     s.state = "nobase"
     return s
@@ -1241,7 +1254,7 @@ function M.RebuildCraft()
   for rid in pairs((db and db.recipes) or {}) do
     local c = ns.craftValue(rid)
     if c then
-      c.perDay = ns.tsmValue("DBRegionSoldPerDay", c.main) or (ns.item(c.main) and ns.item(c.main).sd)
+      c.perDay = ns.soldPerDay(c.main)
       craftList[#craftList + 1] = c
     end
   end
@@ -1384,15 +1397,235 @@ local function scanCraftItems()
   end
 end
 
+-- ------------------------------------------------------------------ stock view (재고)
+-- Every tracked item you own on all characters (TSM + warband bank): what it is worth, how long it
+-- takes to sell at your share of the daily sales, and whether to sell now or keep it.
+--   now     = the newest lowest listing after the cut, or the processing value when that is higher
+--   season  = the season-start guess after the cut beats `now` by 시즌% or more -> 시즌까지 보유
+--   process = processing beats selling as it is
+--   sell    = the lowest listing is at the 판매 적기 line (14-day p75); or at the usual price when there
+--             is nothing to wait for (falling trend, or the season guess is not above it)
+--   split   = takes 보유경고 days or more to sell and the price is not at its low end: start now
+--   wait    = none of these: sell when the price rises
+local TCOLS = {
+  { key = "name", title = "품목", x = 34, w = 168, justify = "LEFT" },
+  { key = "count", title = "보유", x = 204, w = 60, justify = "RIGHT" },
+  { key = "value", title = "재고 가치", x = 268, w = 78, justify = "RIGHT" },
+  { key = "days", title = "다 팔리는 데", x = 350, w = 70, justify = "RIGHT" },
+  { key = "cost", title = "내 매입가", x = 424, w = 66, justify = "RIGHT" },
+  { key = "now", title = "지금 최저가", x = 494, w = 68, justify = "RIGHT" },
+  { key = "season", title = "시즌 예상", x = 566, w = 66, justify = "RIGHT" },
+  { key = "state", title = "판단", x = 646, w = 100, justify = "LEFT" },
+}
+local TSTATE_RANK = { sell = 0, process = 1, split = 2, wait = 3, season = 4, nobase = 5 }
+local TSTATE_TEXT = {
+  sell = color("ff8a5b", "지금 팔기"),
+  split = color("e0b54a", "나눠 팔기"),
+  wait = grey("오르면 팔기"),
+  season = color("5fa8e8", "시즌까지 보유"),
+  nobase = grey("기준 없음"),
+}
+local trows = {}
+local stockList = {}
+local stockSel
+local toffset = 0
+
+local function stockAnalyze(id, n, viaTSM)
+  local cfg = mdb()
+  local it, prov = ns.resolveItem(id)
+  local s = { id = id, count = n, viaTSM = viaTSM, prov = prov, rank = it and it.r,
+    name = (it and it.n) or C_Item.GetItemNameByID(id) or ("item " .. id) }
+  s.myBuy, s.myBuySmart = ns.myCost(id)
+  s.perDay = ns.soldPerDay(id)
+  s.days = s.perDay and n / (s.perDay * cfg.share / 100) or nil
+  if not it or not it.b or not it.b.min then
+    s.state = "nobase"
+    return s
+  end
+  local band = it.b.min
+  local trend = it.t and math.min(1, it.t) or 1
+  s.usual = math.floor(band[3] * trend + 0.5)
+  s.low, s.sellLine = math.floor(band[2] * trend + 0.5), band[4]
+  s.falling = it.t and it.t < 0.93 or false
+  s.now, s.nowSrc = ns.latestMin(id, it)
+  local keep = 1 - ns.AH_CUT
+  local price = s.now or s.usual
+  s.pv = cfg.process and ns.processValue(id) or nil
+  local best = math.max(price * keep, s.pv or 0)
+  -- valued at the usual price: one odd listing now must not make the stock look rich
+  s.value = n * math.max(s.usual * keep, s.pv or 0)
+  local S = WowMarketSeason
+  local se = S and S.items and S.items[id]
+  s.seasonTop = se and (se[3] or s.usual * se[1]) or nil
+  s.seasonBasis = se and ns.seasonBasis(se) or nil
+  s.seasonGain = s.seasonTop and s.seasonTop * keep / best - 1 or nil
+  if s.seasonGain and s.seasonGain >= cfg.seasonNet / 100 then
+    s.state = "season"
+  elseif s.pv and s.pv > price * keep * (1 + PROCESS_MARGIN) then
+    s.state, s.procWord = "process", (ns.processWord(id))
+  elseif not s.now then
+    s.state = "wait" -- nothing listed that we know of: no price to judge
+  elseif s.now >= s.sellLine or (s.now >= s.usual and (s.falling or (s.seasonTop and s.seasonTop <= s.now))) then
+    s.state = "sell"
+  elseif s.days and s.days >= cfg.holdWarn and s.now >= s.low then
+    s.state = "split"
+  else
+    s.state = "wait"
+  end
+  return s
+end
+
+function M.RebuildStock()
+  wipe(stockList)
+  for id in pairs((WowMarketData or {}).items or {}) do
+    local n, viaTSM = held(id)
+    if n > 0 then stockList[#stockList + 1] = stockAnalyze(id, n, viaTSM) end
+  end
+  table.sort(stockList, function(a, b)
+    if a.state ~= b.state then return TSTATE_RANK[a.state] < TSTATE_RANK[b.state] end
+    if (a.value or 0) ~= (b.value or 0) then return (a.value or 0) > (b.value or 0) end
+    return a.id < b.id
+  end)
+end
+
+local function daysText(s)
+  if not s.days then return grey("?") end
+  local t = s.days < 1 and "1일 안" or (BreakUpLargeNumbers(math.floor(s.days + 0.5)) .. "일")
+  return s.days >= mdb().holdWarn and color("e0b54a", t) or t
+end
+
+local function stockRowValues(s)
+  return {
+    name = nameText(s),
+    count = BreakUpLargeNumbers(s.count),
+    value = gold(s.value),
+    days = daysText(s),
+    cost = s.myBuy and (color("b28cff", fmtG(s.myBuy)) .. (s.myBuySmart and "" or grey("*"))) or grey("–"),
+    now = s.now and fmtG(s.now) or grey("–"),
+    season = s.seasonTop and color(s.state == "season" and "5fa8e8" or "9a9a9a", fmtG(s.seasonTop)) or grey("–"),
+    state = s.state == "process" and color("d9824b", s.procWord .. " 유리") or TSTATE_TEXT[s.state],
+  }
+end
+
+function M.SelectStock(id)
+  stockSel = id
+  M.Refresh()
+end
+
+function M.UpdateStockBox()
+  local tb = frame.stock
+  local s
+  for _, x in ipairs(stockList) do if x.id == stockSel then s = x end end
+  if not s then
+    tb.title:SetText(grey("목록에서 품목을 고르면 이유를 보여 줍니다"))
+    tb.detail:SetText(grey("재고 가치 = 평소가에 팔 때 수수료 5%를 뺀 금액 (추출·분쇄 가치가 높으면 그 값)"))
+    return
+  end
+  local cfg = mdb()
+  tb.title:SetText(nameText(s) .. "   " .. (s.state == "process" and color("d9824b", s.procWord .. " 유리") or TSTATE_TEXT[s.state]))
+  local lines = {}
+  local why
+  if s.state == "season" then
+    why = string.format("시즌 예상 ~%s에 팔면 지금보다 %+.0f%% (%s)", fmtG(s.seasonTop), s.seasonGain * 100, s.seasonBasis)
+  elseif s.state == "process" then
+    why = string.format("%s하면 1개당 %s, 그냥 팔면 %s (수수료 뺌)", s.procWord, fmtG(s.pv), fmtG((s.now or s.usual) * (1 - ns.AH_CUT)))
+  elseif s.state == "sell" then
+    if s.now >= s.sellLine then
+      why = string.format("최저가 %s가 판매 적기 %s 이상입니다", fmtG(s.now), fmtG(s.sellLine))
+    elseif s.falling then
+      why = "하락 추세이고 지금 평소가 이상이라 기다릴 이유가 적습니다"
+    else
+      why = string.format("시즌 예상(%s)이 지금보다 높지 않고 지금 평소가 이상입니다", fmtG(s.seasonTop))
+    end
+  elseif s.state == "split" then
+    why = string.format("다 파는 데 %d일 넘게 걸려 지금부터 조금씩 파는 편이 낫습니다", cfg.holdWarn)
+  elseif s.state == "wait" then
+    why = s.now and string.format("최저가가 %s 이상이 되면 파세요 (지금 %s · 평소 %s)", fmtG(s.sellLine), fmtG(s.now), fmtG(s.usual))
+      or "지금 가격을 모릅니다"
+  else
+    why = "가격 기록이 없어 판단하지 못합니다"
+  end
+  lines[1] = why
+  if s.days then
+    lines[#lines + 1] = string.format("%s개를 다 파는 데 약 %s  ", BreakUpLargeNumbers(s.count), daysText(s))
+      .. grey(string.format("(지역 하루 %s개 × 점유 %d%%)", BreakUpLargeNumbers(math.floor(s.perDay + 0.5)), cfg.share))
+  else
+    lines[#lines + 1] = grey("판매량 정보가 없어 며칠 걸릴지 모릅니다")
+  end
+  if s.myBuy and s.now then
+    local roi = s.now * (1 - ns.AH_CUT) / s.myBuy - 1
+    lines[#lines + 1] = "지금 최저가에 팔면 매입가보다 " .. color(roi >= 0 and "19c37d" or "e5604f", string.format("%+.0f%%", roi * 100))
+      .. grey(" (수수료 뺌" .. (s.myBuySmart and "" or ", 전체 구매 평균 기준") .. ")")
+  end
+  if s.nowSrc then lines[#lines + 1] = grey("최저가: " .. s.nowSrc .. (s.viaTSM and " · 수량: TSM 전체 캐릭터 + 전투부대 은행" or " · 수량: 이 캐릭터 + 전투부대 은행만 (TSM 없음)")) end
+  tb.detail:SetText(table.concat(lines, "\n"))
+end
+
+-- "123만g": short enough for four totals on one line
+local function goldShort(c)
+  local g = (c or 0) / 10000
+  if g >= 10000 then return string.format("%s만g", BreakUpLargeNumbers(math.floor(g / 10000 + 0.5))) end
+  return BreakUpLargeNumbers(math.floor(g + 0.5)) .. "g"
+end
+
+function M.RefreshStock()
+  M.RebuildStock()
+  toffset = math.min(toffset, math.max(0, #stockList - ROWS))
+  local sum, total, slow = {}, 0, 0
+  for _, s in ipairs(stockList) do
+    local v = s.value or 0
+    total = total + v
+    sum[s.state] = (sum[s.state] or 0) + v
+    if s.days and s.days >= mdb().holdWarn then slow = slow + v end
+  end
+  for i = 1, ROWS do
+    local row = trows[i]
+    local s = stockList[i + toffset]
+    row.id = s and s.id
+    if s then
+      local v = stockRowValues(s)
+      for key, fs in pairs(row.cells) do fs:SetText(v[key] or "") end
+      row.icon:SetTexture(C_Item.GetItemIconByID(s.id))
+      row.sel:SetShown(s.id == stockSel)
+      row:Show()
+    else
+      row:Hide()
+    end
+  end
+  frame.summary:SetText(string.format("재고 %d종 · 묶인 골드 약 %s · 그중 다 파는 데 %d일 이상 %s%s", #stockList,
+    color("19c37d", gold(total)), mdb().holdWarn, color("e0b54a", gold(slow)),
+    grey(scanning() and string.format("  조회 중 %d / %d", scanDone, math.max(scanTotal, scanDone)) or "")))
+  frame.stockSums:SetText(string.format("%s %s   %s %s   %s %s", TSTATE_TEXT.sell, goldShort((sum.sell or 0) + (sum.process or 0)),
+    TSTATE_TEXT.split, goldShort(sum.split), TSTATE_TEXT.season, goldShort(sum.season)))
+  frame.scanBtn:SetText(scanning() and "조회 중…" or "다시 조회")
+  frame.scanBtn:SetEnabled(not scanning())
+  frame.stockEmpty:SetShown(#stockList == 0)
+  M.UpdateStockBox()
+end
+
 function M.Refresh()
   if not frame or not frame:IsShown() then return end
-  if mode == "sell" then M.RefreshSell() elseif mode == "craft" then M.RefreshCraft() else M.RefreshBuy() end
+  if mode == "sell" then M.RefreshSell() elseif mode == "craft" then M.RefreshCraft()
+  elseif mode == "stock" then M.RefreshStock() else M.RefreshBuy() end
 end
 
 local function scanBagItems()
   M.RebuildSell()
   local ids = {}
   for _, s in ipairs(sellList) do
+    if s.state ~= "nobase" and not fresh(s.id) then ids[#ids + 1] = s.id end
+  end
+  if #ids > 0 then
+    scanTotal, scanDone = #ids + #queue + (current and 1 or 0), 0
+    M.Scan(ids, true)
+  end
+end
+
+-- the stock list works from the hourly data; [다시 조회] searches what you hold
+local function scanStockItems()
+  M.RebuildStock()
+  local ids = {}
+  for _, s in ipairs(stockList) do
     if s.state ~= "nobase" and not fresh(s.id) then ids[#ids + 1] = s.id end
   end
   if #ids > 0 then
@@ -1466,6 +1699,7 @@ local function styleModeButtons()
   style(frame.modeBuy, mode == "buy", "사기")
   style(frame.modeSell, mode == "sell", "팔기")
   style(frame.modeCraft, mode == "craft", "제작")
+  style(frame.modeStock, mode == "stock", "재고")
 end
 
 function M.SetMode(m)
@@ -1473,6 +1707,7 @@ function M.SetMode(m)
   frame.buyView:SetShown(m == "buy")
   frame.sellView:SetShown(m == "sell")
   frame.craftView:SetShown(m == "craft")
+  frame.stockView:SetShown(m == "stock")
   styleModeButtons()
   if m == "sell" then scanBagItems() elseif m == "craft" then scanCraftItems() end
   M.Refresh()
@@ -1503,8 +1738,10 @@ local function buildTable(parent, cols, rowStore, onSelect, onWheel)
     fs:SetWidth(c.w)
     fs:SetJustifyH(c.justify)
     fs:SetText(c.title)
+    header[c.key] = fs
   end
   local list = CreateFrame("Frame", nil, parent)
+  list.header = header
   list:SetPoint("TOPLEFT", header, "BOTTOMLEFT", 0, -2)
   list:SetPoint("RIGHT", 0, 0)
   list:SetHeight(ROWS * ROW_H)
@@ -1538,7 +1775,7 @@ local function buildFrame()
   frame:Hide()
 
   local cfg = mdb()
-  -- shared top bar: 사기 / 팔기, 다시 조회, summary
+  -- shared top bar: 사기 / 팔기 / 제작 / 재고, 다시 조회, summary
   frame.modeBuy = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
   frame.modeBuy:SetSize(48, 22)
   frame.modeBuy:SetPoint("TOPLEFT", 4, -2)
@@ -1554,13 +1791,19 @@ local function buildFrame()
   frame.modeCraft:SetPoint("LEFT", frame.modeSell, "RIGHT", 2, 0)
   frame.modeCraft:SetText("제작")
   frame.modeCraft:SetScript("OnClick", function() M.SetMode("craft") end)
+  frame.modeStock = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
+  frame.modeStock:SetSize(48, 22)
+  frame.modeStock:SetPoint("LEFT", frame.modeCraft, "RIGHT", 2, 0)
+  frame.modeStock:SetText("재고")
+  frame.modeStock:SetScript("OnClick", function() M.SetMode("stock") end)
 
   frame.scanBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
   frame.scanBtn:SetSize(74, 22)
-  frame.scanBtn:SetPoint("LEFT", frame.modeCraft, "RIGHT", 8, 0)
+  frame.scanBtn:SetPoint("LEFT", frame.modeStock, "RIGHT", 8, 0)
   frame.scanBtn:SetText("다시 조회")
   frame.scanBtn:SetScript("OnClick", function()
-    if mode == "sell" then scanBagItems() elseif mode == "craft" then scanCraftItems() else M.ScanAll() end
+    if mode == "sell" then scanBagItems() elseif mode == "craft" then scanCraftItems()
+    elseif mode == "stock" then scanStockItems() else M.ScanAll() end
     M.Refresh()
   end)
 
@@ -1589,15 +1832,8 @@ local function buildFrame()
     if v and v >= 0 and v <= 500 then mdb().seasonNet = v reanalyzeAll() M.Refresh() end
   end)
   frame.seasonNetBox:SetPoint("LEFT", l6, "RIGHT", 6, 0)
-  local l2 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  l2:SetPoint("LEFT", frame.seasonNetBox, "RIGHT", 10, 0)
-  l2:SetText("보유경고")
-  frame.daysBox = numberBox(bv, 28, cfg.holdWarn, function(v)
-    if v and v >= 1 and v <= 365 then mdb().holdWarn = v M.Refresh() end
-  end)
-  frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 6, 0)
   local l4 = bv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-  l4:SetPoint("LEFT", frame.daysBox, "RIGHT", 10, 0)
+  l4:SetPoint("LEFT", frame.seasonNetBox, "RIGHT", 10, 0)
   l4:SetText("점유%")
   frame.shareBox = numberBox(bv, 28, cfg.share, function(v)
     if v and v >= 1 and v <= 100 then mdb().share = v reanalyzeAll() M.Refresh() end
@@ -1610,19 +1846,21 @@ local function buildFrame()
     if v and v >= 0 then mdb().minDaily = v reanalyzeAll() M.Refresh() end
   end)
   frame.minBox:SetPoint("LEFT", l5, "RIGHT", 6, 0)
-  for _, w in ipairs({ { l1, "목표 순익: 평소가에 되팔 때 수수료 빼고 남겨야 할 %" },
-                       { l6, "시즌 매수 목표 순익: 시즌 예상가에 팔 때 수수료 빼고 남겨야 할 %. 몇 달 들고 가고 예상가도 추정이라 일반보다 높게 (기본 30)" },
-                       { l2, "보유량이 내 판매량(하루 판매 × 점유%)으로 이 일수 이상이면 이름 옆 '보유N일'을 노란색으로 (기본 30). 보유량은 살 수량을 줄이지 않습니다" },
-                       { l4, "지역 하루 판매량 중 내가 가져갈 수 있다고 볼 몫 (다른 판매자와 나눠 팔기 때문)" },
-                       { l5, "하루 판매량이 이보다 적으면 '판매 느림'으로 내려 보내고, 절반도 안 되면 목록에서 숨기고 조회도 하지 않습니다" } }) do
-    local hit = CreateFrame("Frame", nil, bv)
-    hit:SetAllPoints(w[1])
+  local function hint(over, text)
+    local hit = CreateFrame("Frame", nil, over:GetParent())
+    hit:SetAllPoints(over)
     hit:SetScript("OnEnter", function(self)
       GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
-      GameTooltip:SetText(w[2], 1, 1, 1, 1, true)
+      GameTooltip:SetText(text, 1, 1, 1, 1, true)
       GameTooltip:Show()
     end)
     hit:SetScript("OnLeave", function() GameTooltip:Hide() end)
+  end
+  for _, w in ipairs({ { l1, "목표 순익: 평소가에 되팔 때 수수료 빼고 남겨야 할 %" },
+                       { l6, "시즌 매수 목표 순익: 시즌 예상가에 팔 때 수수료 빼고 남겨야 할 %. 몇 달 들고 가고 예상가도 추정이라 일반보다 높게 (기본 30)" },
+                       { l4, "지역 하루 판매량 중 내가 가져갈 수 있다고 볼 몫 (다른 판매자와 나눠 팔기 때문)" },
+                       { l5, "하루 판매량이 이보다 적으면 '판매 느림'으로 내려 보내고, 절반도 안 되면 목록에서 숨기고 조회도 하지 않습니다" } }) do
+    hint(w[1], w[2])
   end
   local pc = CreateFrame("CheckButton", nil, bv, "UICheckButtonTemplate")
   pc:SetSize(22, 22)
@@ -1675,6 +1913,27 @@ local function buildFrame()
 
   frame.list = buildTable(bv, COLS, rows, function(id) M.Select(id) end,
     function(delta) offset = math.max(0, offset - delta * 3) end)
+
+  -- the profit column's title is the sort switch: total profit <-> profit per day while it sells
+  local profitTitle = frame.list.header.profit
+  local sortBtn = CreateFrame("Button", nil, frame.list.header)
+  sortBtn:SetAllPoints(profitTitle)
+  sortBtn:SetHighlightTexture("Interface\\QuestFrame\\UI-QuestTitleHighlight", "ADD")
+  local function sortLabel() profitTitle:SetText(mdb().sortDaily and "하루 이익 ▼" or "예상 이익 ▼") end
+  sortLabel()
+  sortBtn:SetScript("OnClick", function()
+    mdb().sortDaily = not mdb().sortDaily
+    offset = 0
+    sortLabel()
+    resort()
+    M.Refresh()
+  end)
+  sortBtn:SetScript("OnEnter", function(self)
+    GameTooltip:SetOwner(self, "ANCHOR_BOTTOM")
+    GameTooltip:SetText("눌러서 매수 정렬 바꾸기\n예상 이익: 다 팔았을 때의 전체 이익\n하루 이익: 전체 이익 ÷ 다 팔리는 날수 (하루 판매 × 점유%, 최소 1일)\n시즌 매수는 항상 전체 이익순입니다", 1, 1, 1, 1, true)
+    GameTooltip:Show()
+  end)
+  sortBtn:SetScript("OnLeave", function() GameTooltip:Hide() end)
 
   local fb = boxFrame(bv, frame.list)
   local ql = fb:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -1808,6 +2067,30 @@ local function buildFrame()
   cb.detail:SetPoint("RIGHT", cb, "RIGHT", -10, 0) -- no controls on the right: use the full width
   frame.craft = cb
 
+  -- ---------------- stock view
+  local tv = CreateFrame("Frame", nil, frame)
+  tv:SetAllPoints()
+  tv:Hide()
+  frame.stockView = tv
+  local l2 = tv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  l2:SetPoint("LEFT", frame.scanBtn, "RIGHT", 12, 0)
+  l2:SetText("보유경고")
+  frame.daysBox = numberBox(tv, 28, cfg.holdWarn, function(v)
+    if v and v >= 1 and v <= 365 then mdb().holdWarn = v M.Refresh() end
+  end)
+  frame.daysBox:SetPoint("LEFT", l2, "RIGHT", 6, 0)
+  hint(l2, "다 파는 데 이 일수 이상 걸리는 재고를 노란색으로 표시하고 '나눠 팔기'를 권합니다 (기본 30). [사기] 목록의 '보유N일'도 같은 기준입니다. 보유량은 살 수량을 줄이지 않습니다")
+  frame.stockSums = tv:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
+  frame.stockSums:SetPoint("LEFT", frame.daysBox, "RIGHT", 16, 0)
+  local tl = buildTable(tv, TCOLS, trows, function(id) M.SelectStock(id) end,
+    function(delta) toffset = math.max(0, toffset - delta * 3) end)
+  frame.stockEmpty = tv:CreateFontString(nil, "OVERLAY", "GameFontDisable")
+  frame.stockEmpty:SetPoint("TOP", tl, "TOP", 0, -40)
+  frame.stockEmpty:SetText("가지고 있는 추적 품목이 없습니다")
+  local tb = boxFrame(tv, tl)
+  tb.detail:SetPoint("RIGHT", tb, "RIGHT", -10, 0) -- no controls on the right: use the full width
+  frame.stock = tb
+
   styleModeButtons()
   frame:SetScript("OnShow", function()
     ns.suppressPanel = true
@@ -1817,7 +2100,7 @@ local function buildFrame()
       scanCraftItems()
     elseif mode == "sell" then
       scanBagItems()
-    elseif not scanning() and time() - lastScanAt > RESCAN_AFTER then
+    elseif mode == "buy" and not scanning() and time() - lastScanAt > RESCAN_AFTER then
       M.ScanAll()
     end
     M.Refresh()
